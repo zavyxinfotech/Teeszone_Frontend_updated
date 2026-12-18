@@ -8,6 +8,7 @@ import {
   FALLBACK_GOOGLE_DATA,
 } from "@/lib/googleReviews";
 import { CustomerReviewCard } from "@/components/reviews/CustomerReviewCard";
+import { assetUrl } from "@/lib/site";
 
 export function GoogleGIcon({ className = "w-5 h-5" }: { className?: string }) {
   return (
@@ -45,7 +46,7 @@ export function CustomerReviewsSection({
   // Fetch updated reviews on client if needed
   useEffect(() => {
     let isMounted = true;
-    fetch("/api/reviews/google")
+    fetch(assetUrl("/api/reviews/google"))
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
         if (json && isMounted) {
