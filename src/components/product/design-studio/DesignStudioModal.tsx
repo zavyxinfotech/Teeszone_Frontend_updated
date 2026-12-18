@@ -1696,7 +1696,7 @@ export function DesignStudioModal({
                 <span className="hidden sm:inline">Back</span>
               </button>
               <span className="hidden sm:inline-block h-4 w-px bg-rose-200" />
-              <Image src="/logo.webp" alt="TeesZone" width={95} height={24} className="h-5 w-auto object-contain" />
+              <Image src={assetUrl("/logo.webp")} alt="TeesZone" width={95} height={24} className="h-5 w-auto object-contain" />
               <span className="hidden md:inline-block text-xs font-bold text-gray-800 truncate max-w-[180px]">
                 {product.name}
               </span>
@@ -2224,6 +2224,14 @@ export function DesignStudioModal({
                 <img
                   src={currentGarmentImage}
                   alt={`${product.name} ${activeSide}`}
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0 && img.naturalWidth / img.naturalHeight > 1.3) {
+                      img.style.transform = "scale(1.33)";
+                    } else {
+                      img.style.transform = "";
+                    }
+                  }}
                   className="w-full h-full object-contain filter drop-shadow-xl pointer-events-none select-none"
                 />
 
