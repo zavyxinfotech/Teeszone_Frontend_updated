@@ -6,6 +6,17 @@ const nextConfig: NextConfig = {
   ...(basePath ? { basePath } : {}),
   skipTrailingSlashRedirect: true,
   compress: true,
+  serverExternalPackages: ["@aws-sdk/client-s3"],
+  async redirects() {
+    return [
+      {
+        source: "/",
+        destination: "/shop",
+        basePath: false,
+        permanent: false,
+      },
+    ];
+  },
   // A stray lockfile in the home directory confuses workspace-root inference.
   turbopack: { root: __dirname },
   images: {

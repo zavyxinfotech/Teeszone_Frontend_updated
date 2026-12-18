@@ -1400,8 +1400,8 @@ export function DesignStudioModal({
               onDrop={handleDropFile}
               onClick={() => fileInputRef.current?.click()}
               className={`flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed p-5 sm:p-6 text-center cursor-pointer transition-all ${isDragOverDropzone
-                  ? "border-[#80011F] bg-rose-50/80 scale-[1.01]"
-                  : "border-rose-200/90 bg-[#FFFDFC] hover:border-[#80011F] hover:bg-rose-50/50"
+                ? "border-[#80011F] bg-rose-50/80 scale-[1.01]"
+                : "border-rose-200/90 bg-[#FFFDFC] hover:border-[#80011F] hover:bg-rose-50/50"
                 }`}
             >
               <div className="flex h-12 w-12 items-center justify-center rounded-full bg-rose-100 text-[#80011F] shadow-xs">
@@ -1850,11 +1850,10 @@ export function DesignStudioModal({
                           type="button"
                           onClick={() => setSelectedColorIdx(i)}
                           title={`${c.name} (${c.hex})`}
-                          className={`relative flex h-7 w-7 items-center justify-center rounded-full border transition-all hover:scale-110 cursor-pointer ${
-                            selectedColorIdx === i
+                          className={`relative flex h-7 w-7 items-center justify-center rounded-full border transition-all hover:scale-110 cursor-pointer ${selectedColorIdx === i
                               ? "border-[#80011F] ring-2 ring-[#80011F] ring-offset-2 shadow-xs"
                               : "border-black/15 opacity-80 hover:opacity-100"
-                          }`}
+                            }`}
                           style={{ backgroundColor: c.hex }}
                         >
                           {selectedColorIdx === i && (
@@ -1890,8 +1889,8 @@ export function DesignStudioModal({
                               type="button"
                               onClick={() => applyFrontPreset(pos)}
                               className={`rounded-xl border py-2 text-[11px] font-bold transition-all cursor-pointer ${frontPreset === pos
-                                  ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
-                                  : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
+                                ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
+                                : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
                                 }`}
                             >
                               {pos}
@@ -1910,8 +1909,8 @@ export function DesignStudioModal({
                               type="button"
                               onClick={() => applyBackPreset(pos)}
                               className={`rounded-xl border py-2 text-[11px] font-bold transition-all cursor-pointer ${backPreset === pos
-                                  ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
-                                  : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
+                                ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
+                                : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
                                 }`}
                             >
                               {pos}
@@ -1931,8 +1930,8 @@ export function DesignStudioModal({
                             type="button"
                             onClick={() => setPrintType(pt)}
                             className={`rounded-xl border py-1.5 text-[11px] font-bold transition-all cursor-pointer ${printType === pt
-                                ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
-                                : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
+                              ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
+                              : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
                               }`}
                           >
                             {pt}
@@ -2257,8 +2256,8 @@ export function DesignStudioModal({
                           transform: el.rotation ? `rotate(${el.rotation}deg)` : undefined,
                         }}
                         className={`absolute flex items-center justify-center cursor-move transition-shadow ${isSelected
-                            ? "ring-2 ring-[#80011F] ring-offset-1 bg-[#80011F]/5 shadow-lg rounded"
-                            : "hover:ring-1 hover:ring-[#80011F]/50"
+                          ? "ring-2 ring-[#80011F] ring-offset-1 bg-[#80011F]/5 shadow-lg rounded"
+                          : "hover:ring-1 hover:ring-[#80011F]/50"
                           }`}
                       >
                         {/* Logo & Image Layers */}
@@ -2604,8 +2603,8 @@ export function DesignStudioModal({
                                 )
                               }
                               className={`flex-1 rounded-lg border py-1 text-xs ${(!selectedElement.align || selectedElement.align === "center")
-                                  ? "bg-[#80011F] text-white border-[#80011F]"
-                                  : "bg-white text-gray-700"
+                                ? "bg-[#80011F] text-white border-[#80011F]"
+                                : "bg-white text-gray-700"
                                 }`}
                             >
                               <AlignCenter size={13} className="mx-auto" />
@@ -2672,8 +2671,8 @@ export function DesignStudioModal({
                               )
                             }
                             className={`h-6 w-6 rounded-full border shadow-2xs transition-transform hover:scale-110 cursor-pointer ${(selectedElement.fillColor === hex || selectedElement.strokeColor === hex)
-                                ? "ring-2 ring-[#80011F] scale-110"
-                                : ""
+                              ? "ring-2 ring-[#80011F] scale-110"
+                              : ""
                               }`}
                             style={{ backgroundColor: hex }}
                           />
@@ -2854,8 +2853,8 @@ export function DesignStudioModal({
                         key={el.id}
                         onClick={() => setSelectedElementId(el.id)}
                         className={`flex items-center justify-between gap-2 p-2 rounded-xl border text-xs cursor-pointer transition-all ${isSelected
-                            ? "bg-rose-50 border-[#80011F] font-bold text-[#80011F]"
-                            : "bg-white border-gray-200 text-gray-700 hover:border-gray-300"
+                          ? "bg-rose-50 border-[#80011F] font-bold text-[#80011F]"
+                          : "bg-white border-gray-200 text-gray-700 hover:border-gray-300"
                           }`}
                       >
                         <div className="flex items-center gap-2 truncate">
@@ -3028,9 +3027,8 @@ export function DesignStudioModal({
                           key={c.name}
                           type="button"
                           onClick={() => setSelectedColorIdx(i)}
-                          className={`h-7 w-7 rounded-full border shrink-0 relative flex items-center justify-center ${
-                            selectedColorIdx === i ? "ring-2 ring-[#80011F] ring-offset-1" : "border-black/15"
-                          }`}
+                          className={`h-7 w-7 rounded-full border shrink-0 relative flex items-center justify-center ${selectedColorIdx === i ? "ring-2 ring-[#80011F] ring-offset-1" : "border-black/15"
+                            }`}
                           style={{ backgroundColor: c.hex }}
                           title={`${c.name} (${c.hex})`}
                         >
@@ -3051,18 +3049,16 @@ export function DesignStudioModal({
                       <button
                         type="button"
                         onClick={() => handleSwitchSide("front")}
-                        className={`rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${
-                          activeSide === "front" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-700"
-                        }`}
+                        className={`rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${activeSide === "front" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-700"
+                          }`}
                       >
                         Front
                       </button>
                       <button
                         type="button"
                         onClick={() => handleSwitchSide("back")}
-                        className={`rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${
-                          activeSide === "back" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-700"
-                        }`}
+                        className={`rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${activeSide === "back" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-700"
+                          }`}
                       >
                         Back
                       </button>
@@ -3078,9 +3074,8 @@ export function DesignStudioModal({
                           key={pos}
                           type="button"
                           onClick={() => applyFrontPreset(pos)}
-                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border ${
-                            frontPreset === pos ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
-                          }`}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border ${frontPreset === pos ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
+                            }`}
                         >
                           {pos}
                         </button>
@@ -3091,9 +3086,8 @@ export function DesignStudioModal({
                           key={pos}
                           type="button"
                           onClick={() => applyBackPreset(pos)}
-                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border ${
-                            backPreset === pos ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
-                          }`}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border ${backPreset === pos ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
+                            }`}
                         >
                           {pos}
                         </button>

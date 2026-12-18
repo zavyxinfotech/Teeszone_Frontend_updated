@@ -18,7 +18,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { AccountShell } from "@/components/account/AccountShell";
-import { waLink } from "@/lib/site";
+import { assetUrl, waLink } from "@/lib/site";
 import { useAuth } from "@/lib/auth";
 import { GoogleReviewModal } from "@/components/notifications/GoogleReviewModal";
 import { SocialFollowModal } from "@/components/notifications/SocialFollowModal";
@@ -434,8 +434,9 @@ export function OrdersView() {
                                     <div className="relative h-10 w-10 rounded border border-line bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
                                       {/* eslint-disable-next-line @next/next/no-img-element */}
                                       <img
-                                        src={previewImg}
+                                        src={previewImg.startsWith("data:") ? previewImg : assetUrl(previewImg)}
                                         alt={it.name}
+                                        loading="lazy"
                                         className="h-full w-full object-contain"
                                       />
                                     </div>

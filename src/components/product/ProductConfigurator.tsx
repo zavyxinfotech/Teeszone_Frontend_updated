@@ -31,6 +31,7 @@ import { offPct } from "@/lib/pricing";
 import { useCart } from "@/lib/cart";
 import { useWishlist } from "@/lib/wishlist";
 import { useAuth } from "@/lib/auth";
+import { assetUrl } from "@/lib/site";
 import { logCustomerActivity } from "@/lib/activity";
 import { TEESZONE_GOOGLE_REVIEWS_URL } from "@/data/ratings";
 import { VERIFIED_GOOGLE_REVIEWS } from "@/lib/googleReviews";
@@ -755,7 +756,7 @@ export function ProductConfigurator({
               {/* Main Product Image Container - Reduced width & height (4:5 ratio) */}
               <div className="group relative flex-1 aspect-[4/5] min-w-0 overflow-hidden rounded-xl border border-line bg-surface">
                 <Image
-                  src={currentMainImage}
+                  src={assetUrl(currentMainImage)}
                   alt={`${product.name} — ${color.name} (Angle ${activeImageIdx + 1})`}
                   fill
                   priority
@@ -830,7 +831,7 @@ export function ProductConfigurator({
                           }`}
                       >
                         <Image
-                          src={imgSrc}
+                          src={assetUrl(imgSrc)}
                           alt={`${product.name} view ${idx + 1}`}
                           fill
                           sizes="80px"
@@ -1383,11 +1384,11 @@ export function ProductConfigurator({
                 onError={(e) => {
                   const s = (product.slug || "").toLowerCase();
                   if (s.includes("hoodie")) {
-                    e.currentTarget.src = "/size-charts/hoodie-size-chart.webp";
+                    e.currentTarget.src = assetUrl("/size-charts/hoodie-size-chart.webp");
                   } else if (s.includes("women")) {
-                    e.currentTarget.src = "/size-charts/womens-polo-size-chart.webp";
+                    e.currentTarget.src = assetUrl("/size-charts/womens-polo-size-chart.webp");
                   } else {
-                    e.currentTarget.src = "/size-charts/mens-polo-size-chart.webp";
+                    e.currentTarget.src = assetUrl("/size-charts/mens-polo-size-chart.webp");
                   }
                 }}
                 className="max-h-[90vh] w-auto max-w-full object-contain rounded-xl mx-auto"

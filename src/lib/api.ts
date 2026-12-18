@@ -74,6 +74,13 @@ const SERVER_API_URL =
   process.env.API_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4010/api";
 const CLIENT_API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4010/api";
 
+function serverFetchOptions(): RequestInit & { next?: { revalidate: number } } {
+  return {
+    next: { revalidate: 0 },
+    signal: AbortSignal.timeout(3000),
+  };
+}
+
 import { collections, segments, getCollection as getMockCollection } from "@/data/navigation";
 import { products, getProduct as getMockProduct, getProductsByCollection as getMockProductsByCollection } from "@/data/products";
 import { fabrics } from "@/data/fabrics";
@@ -167,9 +174,7 @@ function fixProduct(p: Product): Product {
 
 export async function getProduct3DModels(slug: string): Promise<ProductColorModel[]> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/products/${encodeURIComponent(slug)}/3d-models`, {
-      next: { revalidate: 0 },
-    });
+    const res = await fetch(`${SERVER_API_URL}/products/${encodeURIComponent(slug)}/3d-models`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.data) && json.data.length > 0) {
@@ -185,9 +190,7 @@ export async function getProduct3DModels(slug: string): Promise<ProductColorMode
 
 export async function getProducts(): Promise<Product[]> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/products`, {
-      next: { revalidate: 0 },
-    });
+    const res = await fetch(`${SERVER_API_URL}/products`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.data) && json.data.length > 0) {
@@ -202,9 +205,7 @@ export async function getProducts(): Promise<Product[]> {
 
 export async function getProductsByCollection(slug: string): Promise<Product[]> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/products?collection=${encodeURIComponent(slug)}`, {
-      next: { revalidate: 0 },
-    });
+    const res = await fetch(`${SERVER_API_URL}/products?collection=${encodeURIComponent(slug)}`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.data) && json.data.length > 0) {
@@ -219,9 +220,7 @@ export async function getProductsByCollection(slug: string): Promise<Product[]> 
 
 export async function getProduct(slug: string): Promise<Product | null> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/products/${encodeURIComponent(slug)}`, {
-      next: { revalidate: 0 },
-    });
+    const res = await fetch(`${SERVER_API_URL}/products/${encodeURIComponent(slug)}`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
       if (json.data) {
@@ -237,9 +236,7 @@ export async function getProduct(slug: string): Promise<Product | null> {
 
 export async function getCollections(): Promise<Collection[]> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/collections`, {
-      next: { revalidate: 0 },
-    });
+    const res = await fetch(`${SERVER_API_URL}/collections`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.data) && json.data.length > 0) {

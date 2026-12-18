@@ -9,6 +9,7 @@ import type { Product } from "@/lib/types";
 import { offPct } from "@/lib/pricing";
 import { useWishlist } from "@/lib/wishlist";
 import { useAuth } from "@/lib/auth";
+import { assetUrl } from "@/lib/site";
 
 import { getProductRating, TEESZONE_GOOGLE_REVIEWS_URL, isPoloProduct } from "@/data/ratings";
 export { isPoloProduct };
@@ -143,22 +144,23 @@ export function ProductCard({ product }: { product: Product }) {
         >
           {isPolo ? (
             <Link href={`/products/${product.slug}`} className="relative block h-full w-full">
-              {cardImages.map((img, i) => (
-                <Image
-                  key={`${img.src}-${i}`}
-                  src={img.src}
-                  alt={`${product.name} - ${img.name}`}
-                  fill
-                  sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw"
-                  className={`transition-all duration-700 ease-in-out ${i === activeIdx
-                      ? "opacity-100 scale-100 z-10"
-                      : "opacity-0 scale-98 z-0 pointer-events-none"
-                    } ${(img.src || "").toLowerCase().endsWith(".svg")
+              {(() => {
+                const activeImg = cardImages[activeIdx] || cardImages[0];
+                if (!activeImg) return null;
+                return (
+                  <Image
+                    key={`${activeImg.src}-${activeIdx}`}
+                    src={assetUrl(activeImg.src)}
+                    alt={`${product.name} - ${activeImg.name}`}
+                    fill
+                    sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw"
+                    className={`transition-all duration-300 ease-in-out ${(activeImg.src || "").toLowerCase().endsWith(".svg")
                       ? "object-contain p-3"
                       : "object-cover object-top"
-                    }`}
-                />
-              ))}
+                      }`}
+                  />
+                );
+              })()}
 
               {/* Color variations aligned at bottom-right corner */}
               {cardImages.length > 1 && (
@@ -198,7 +200,7 @@ export function ProductCard({ product }: { product: Product }) {
             /* Non-Polo Product: Hidden Navigation with Shaded Background & Coming Soon Badge */
             <div className="relative block h-full w-full select-none cursor-default">
               <Image
-                src={product.colors[0]?.image || "/products/crew-white.svg"}
+                src={assetUrl(product.colors[0]?.image || "/products/crew-white.svg")}
                 alt={product.name}
                 fill
                 sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw"

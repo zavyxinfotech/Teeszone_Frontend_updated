@@ -20,7 +20,7 @@ import type { Product } from "@/lib/types";
 import { useAuth } from "@/lib/auth";
 import { openRazorpayCheckout } from "@/lib/razorpay";
 import { logCustomerActivity } from "@/lib/activity";
-import { waLink } from "@/lib/site";
+import { assetUrl, waLink } from "@/lib/site";
 
 interface PricedLine extends CartItem {
   unitPrice: number;
@@ -279,7 +279,7 @@ export function CartView({ products }: { products: Product[] }) {
                 className="shrink-0 overflow-hidden border border-line bg-surface"
               >
                 <Image
-                  src={l.image}
+                  src={assetUrl(l.image)}
                   alt={`${l.name} — ${l.colorName}`}
                   width={96}
                   height={96}

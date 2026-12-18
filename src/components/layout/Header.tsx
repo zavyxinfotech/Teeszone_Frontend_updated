@@ -94,7 +94,7 @@ export function Header({
             width={168}
             height={33}
             className="w-[125px] sm:w-[168px] h-auto object-contain"
-            preload
+            priority
           />
         </Link>
 
@@ -154,7 +154,7 @@ export function Header({
                       className="group/tile relative hidden w-44 overflow-hidden bg-surface xl:block"
                     >
                       <Image
-                        src={featuredBySegment[seg.slug] ?? "/products/crew-white.svg"}
+                        src={assetUrl(featuredBySegment[seg.slug] ?? "/products/crew-white.svg")}
                         alt={`${seg.name} range`}
                         width={220}
                         height={220}

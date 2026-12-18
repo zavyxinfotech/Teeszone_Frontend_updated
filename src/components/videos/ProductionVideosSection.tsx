@@ -199,7 +199,7 @@ export function ProductionVideosSection() {
                 <video
                   src={videoWithTime}
                   poster={posterSrc}
-                  preload="auto"
+                  preload="metadata"
                   muted
                   playsInline
                   className="w-full h-full object-cover opacity-90 transition-transform duration-500 ease-out group-hover:scale-105 group-hover:opacity-100"

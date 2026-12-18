@@ -44,12 +44,34 @@ function getPortfolioImage(item: PortfolioClient): string {
   return item.imageUrl || item.s3Url || assetUrl("/portfolio/01-zoho-crm.webp");
 }
 
+const REMOVED_PORTFOLIO_PREFIXES = [
+  "01-zoho-crm",
+  "02-pv-renewable",
+  "03-briar-tea",
+  "07-magnus",
+  "08-skyline-lite",
+  "09-holy-cross",
+  "10-mrf-vapocure",
+  "15-unify-academy",
+  "16-splash-events",
+  "17-address-developers",
+  "19-hindu-global-school",
+  "28-singles-network",
+  "29-helping-hands",
+  "30-lazana-hotels",
+];
+
+function isRemovedPortfolioClient(item: PortfolioClient): boolean {
+  const hay = `${item.id || ""} ${item.imageFileName || ""} ${item.imageUrl || ""} ${item.webpUrl || ""} ${item.localImageUrl || ""}`.toLowerCase();
+  return REMOVED_PORTFOLIO_PREFIXES.some((p) => hay.includes(p));
+}
+
 export function ClientPortfolioGallery({
   title = "Delivered With Pride: Real Client Portfolio",
   subtitle = "Actual client photographs of customized T-shirts, corporate uniforms and institutional apparel manufactured and supplied factory-direct by TeesZone.",
 }: ClientPortfolioGalleryProps) {
   const [clients, setClients] = useState<PortfolioClient[]>(
-    initialClientsData as PortfolioClient[]
+    (initialClientsData as PortfolioClient[]).filter((c) => !isRemovedPortfolioClient(c))
   );
   const [selectedImage, setSelectedImage] = useState<{
     url: string;
@@ -69,7 +91,8 @@ export function ClientPortfolioGallery({
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
         if (!isMounted || !json?.data?.items?.length) return;
-        setClients(json.data.items);
+        const filtered = (json.data.items as PortfolioClient[]).filter((c) => !isRemovedPortfolioClient(c));
+        if (filtered.length > 0) setClients(filtered);
       })
       .catch(() => {
         // Fallback to bundled initialClientsData

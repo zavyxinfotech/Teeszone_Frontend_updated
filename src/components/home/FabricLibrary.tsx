@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Check } from "lucide-react";
 import type { Fabric, FabricLibraryContent } from "@/lib/types";
 import { Reveal } from "@/components/ui/Reveal";
+import { assetUrl } from "@/lib/site";
 
 export function FabricLibrary({
   fabrics,
@@ -56,7 +57,7 @@ export function FabricLibrary({
         >
           <div className="mx-auto w-48 md:w-full">
             <Image
-              src={fabric.image}
+              src={assetUrl(fabric.image)}
               alt={fabric.name}
               width={320}
               height={320}

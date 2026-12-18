@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { Reveal } from "@/components/ui/Reveal";
 import { CountUp } from "@/components/ui/CountUp";
+import { assetUrl } from "@/lib/site";
 import type { HeroContent } from "@/lib/types";
 
 import heroImg from "@/assets/images/Home_page_Hero_image.webp";
@@ -49,10 +50,9 @@ export function HeroSplit({ content }: { content?: HeroContent }) {
       <div className="absolute inset-0 hidden md:block pointer-events-none select-none">
         {content?.bgImageDesktop ? (
           <Image
-            src={content.bgImageDesktop}
+            src={assetUrl(content.bgImageDesktop)}
             alt=""
             fill
-            priority
             unoptimized
             sizes="100vw"
             className="object-cover object-center"
@@ -62,7 +62,6 @@ export function HeroSplit({ content }: { content?: HeroContent }) {
             src={heroBgDesktop}
             alt=""
             fill
-            priority
             sizes="100vw"
             className="object-cover object-center"
           />
@@ -73,10 +72,9 @@ export function HeroSplit({ content }: { content?: HeroContent }) {
       <div className="absolute inset-0 block md:hidden pointer-events-none select-none">
         {content?.bgImageMobile ? (
           <Image
-            src={content.bgImageMobile}
+            src={assetUrl(content.bgImageMobile)}
             alt=""
             fill
-            priority
             unoptimized
             sizes="100vw"
             className="object-cover object-top"
@@ -86,7 +84,6 @@ export function HeroSplit({ content }: { content?: HeroContent }) {
             src={heroBgMobile}
             alt=""
             fill
-            priority
             sizes="100vw"
             className="object-cover object-top"
           />
@@ -150,9 +147,8 @@ export function HeroSplit({ content }: { content?: HeroContent }) {
                 <div className="relative w-full">
                   {content?.heroImage ? (
                     <Image
-                      src={content.heroImage}
+                      src={assetUrl(content.heroImage)}
                       alt={title}
-                      priority
                       width={600}
                       height={600}
                       unoptimized
@@ -162,7 +158,6 @@ export function HeroSplit({ content }: { content?: HeroContent }) {
                     <Image
                       src={heroImg}
                       alt={title}
-                      priority
                       className="h-auto w-full object-contain mx-auto"
                     />
                   )}
@@ -225,7 +220,7 @@ export function HeroSplit({ content }: { content?: HeroContent }) {
               <div className="relative ml-auto w-full max-w-xl lg:max-w-2xl xl:max-w-3xl md:scale-105 lg:scale-110 xl:scale-115 origin-right">
                 {content?.heroImage ? (
                   <Image
-                    src={content.heroImage}
+                    src={assetUrl(content.heroImage)}
                     alt={title}
                     priority
                     width={800}
