@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 
+const BACKEND_API_URL =
+  process.env.API_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4010/api";
+
 // Configure AWS S3 Client with credentials from environment
 const s3Client = new S3Client({
   region: process.env.AWS_REGION || "ap-southeast-2",
@@ -72,8 +75,32 @@ export async function handleS3MediaStream(
         "Access-Control-Allow-Origin": "*",
       },
     });
-  } catch (err: any) {
-    console.error("Error streaming S3 object:", err?.message || err);
+  } catch (err: unknown) {
+    // Fallback to backend media endpoint if frontend S3 credentials are absent or fail
+    try {
+      const { path } = await params;
+      const key = (path || []).join("/");
+      if (key) {
+        const backendRes = await fetch(`${BACKEND_API_URL}/upload/media/${key}`, {
+          cache: "no-store",
+        });
+        if (backendRes.ok) {
+          const arrayBuffer = await backendRes.arrayBuffer();
+          const contentType = backendRes.headers.get("content-type") || "image/png";
+          return new NextResponse(new Uint8Array(arrayBuffer), {
+            headers: {
+              "Content-Type": contentType,
+              "Cache-Control": "public, max-age=31536000, immutable",
+              "Access-Control-Allow-Origin": "*",
+            },
+          });
+        }
+      }
+    } catch {
+      // Ignore backend fallback failure
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("Error streaming S3 object:", msg);
     return new NextResponse("Not Found", { status: 404 });
   }
 }

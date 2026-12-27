@@ -13,6 +13,7 @@ import {
 import { authApi, type AuthSession, type RegisterPayload } from "@/lib/api";
 import type { AuthUser } from "@/lib/types";
 import { logCustomerActivity } from "@/lib/activity";
+import { claimAllGuestDraftsForUser } from "@/lib/customizationPersistence";
 
 // token lives in localStorage, profile is always re-fetched from /auth/me
 
@@ -54,7 +55,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     authApi
       .me(stored)
-      .then((profile) => {
+      .then(async (profile) => {
+        if (cancelled) return;
+        await claimAllGuestDraftsForUser(stored, profile.id).catch(() => {});
         if (cancelled) return;
         setToken(stored);
         setUserState(profile);
@@ -72,11 +75,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
   /* eslint-enable react-hooks/set-state-in-effect */
 
-  const adopt = useCallback((session: AuthSession, isRegister = false) => {
+  const adopt = useCallback(async (session: AuthSession, isRegister = false) => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ token: session.token }));
     try {
       localStorage.setItem("teeszone-token-v1", session.token);
     } catch {}
+
+    // Associate any pending guest customization drafts with the authenticated user
+    // BEFORE updating React user state so redirects land with drafts already claimed
+    await claimAllGuestDraftsForUser(session.token, session.user.id).catch(() => {});
+
     setToken(session.token);
     setUserState(session.user);
 

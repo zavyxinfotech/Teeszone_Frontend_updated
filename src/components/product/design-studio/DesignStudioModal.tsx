@@ -12,6 +12,7 @@ import {
   Bold,
   Check,
   CheckCircle2,
+  ChevronDown,
   CloudUpload,
   Copy,
   Download,
@@ -20,6 +21,7 @@ import {
   Italic,
   Layers,
   Loader2,
+  Lock,
   Minus,
   Palette,
   Plus,
@@ -31,20 +33,43 @@ import {
   Trash2,
   Type,
   Underline,
+  Unlock,
   Upload,
   X,
 } from "lucide-react";
 import type { Product, ProductColor } from "@/lib/types";
 import {
   CropArea,
+  LogoColorOption,
+  PRINTABLE_PHYSICAL_CM,
+  PublicTippingConfigPayload,
+  TshirtView,
   cropImageCanvas,
-  removeBackgroundCanvas,
+  fetchActiveLogoColors,
+  fetchActiveTshirtColors,
+  fetchPublicTippingConfig,
+  pctToPhysicalCm,
+  physicalCmToPct,
+  removeBackgroundAI,
+  recolorLogoImage,
+  resolveApiMediaUrl,
+  saveFinalLogoToBackend,
+  uploadOriginalLogoToBackend,
   enhanceLogoCanvas,
   generateCompositeGarment,
 } from "./canvasUtils";
+import {
+  createDefaultTippingConfig,
+  type CustomerTippingConfig,
+  type TippingGeometryOffsets,
+} from "./tippingRenderer";
+import { TippingOverlaySvg } from "./TippingOverlay";
+import { TippingControlsPanel } from "./TippingControlsPanel";
+import { useAuth } from "@/lib/auth";
 import { generateAndDownloadBrandedMockup } from "@/lib/mockupDownload";
 import { logCustomerActivity } from "@/lib/activity";
 import { assetUrl } from "@/lib/site";
+import type { CropDimensions } from "@/lib/customizationPersistence";
 
 export interface StudioElement {
   id: string;
@@ -55,6 +80,9 @@ export interface StudioElement {
   y: number;
   width: number;
   height: number;
+  widthCm?: number;
+  heightCm?: number;
+  aspectLocked?: boolean;
   rotation: number; // degrees
   opacity: number; // 0 - 1
   locked: boolean;
@@ -62,6 +90,8 @@ export interface StudioElement {
   // Logo & Image specific
   imageUrl?: string;
   rawUploadedUrl?: string;
+  bgRemovedUrl?: string;
+  logoColorHex?: string | null;
   hasRemovedBg?: boolean;
   isEnhanced?: boolean;
   // Text specific
@@ -83,6 +113,7 @@ export interface StudioElement {
 }
 
 export interface CustomDesignResult {
+  draftUuid?: string;
   productId: string;
   productSlug: string;
   productName: string;
@@ -90,18 +121,86 @@ export interface CustomDesignResult {
   colorHex: string;
   garmentImageFront: string;
   garmentImageBack: string;
+  garmentImageLeft?: string;
+  garmentImageRight?: string;
   frontPreviewUrl: string;
   backPreviewUrl: string;
+  leftPreviewUrl?: string | null;
+  rightPreviewUrl?: string | null;
   frontLogoUrl?: string | null;
   backLogoUrl?: string | null;
+  leftLogoUrl?: string | null;
+  rightLogoUrl?: string | null;
+  originalLogoUrl?: string | null;
+  originalLogoName?: string;
+  bgRemovedLogoUrl?: string | null;
+  logoColorHex?: string | null;
+  selectedColorId?: number | null;
+  logoAssetId?: number | null;
+  logoAssetSecret?: string | null;
+  croppedLogoUrl?: string | null;
+  cropArea?: CropArea | null;
+  cropDimensions?: CropDimensions | null;
+  autoRemoveBg?: boolean;
   companyName?: string;
+  customText?: string;
+  activeSide?: TshirtView;
   frontPositionPreset: "Left Chest" | "Right Chest" | "Center Chest";
   backPositionPreset: "Upper Back" | "Center Back" | "Full Back" | "None";
   printType: "Full Colour" | "White" | "Black" | "Auto";
   frontElements: StudioElement[];
   backElements: StudioElement[];
+  leftElements?: StudioElement[];
+  rightElements?: StudioElement[];
+  customization?: {
+    views: {
+      front: { layers: StudioElement[] };
+      back: { layers: StudioElement[] };
+      left: { layers: StudioElement[] };
+      right: { layers: StudioElement[] };
+    };
+  };
+  tipping?: CustomerTippingConfig | null;
+  tippingGeometry?: TippingGeometryOffsets | null;
   totalQty?: number;
   calculatedPricePerPiece?: number;
+}
+
+export interface StudioDraftSnapshot {
+  studioStep: "upload" | "crop" | "studio";
+  rawUploadedLogo: string | null;
+  uploadedLogoName: string;
+  bgRemovedLogoUrl: string | null;
+  logoColorHex: string | null;
+  selectedColorId?: number | null;
+  logoAssetId?: number | null;
+  logoAssetSecret?: string | null;
+  croppedLogoUrl: string | null;
+  cropArea: CropArea;
+  cropDimensions?: CropDimensions | null;
+  autoRemoveBgInCrop: boolean;
+  companyNameInput: string;
+  additionalTextInput: string;
+  colorName: string;
+  colorHex: string;
+  activeSide: TshirtView;
+  frontPreset: "Left Chest" | "Right Chest" | "Center Chest";
+  backPreset: "Upper Back" | "Center Back" | "Full Back" | "None";
+  printType: "Full Colour" | "White" | "Black" | "Auto";
+  frontElements: StudioElement[];
+  backElements: StudioElement[];
+  leftElements?: StudioElement[];
+  rightElements?: StudioElement[];
+  customization?: {
+    views: {
+      front: { layers: StudioElement[] };
+      back: { layers: StudioElement[] };
+      left: { layers: StudioElement[] };
+      right: { layers: StudioElement[] };
+    };
+  };
+  tipping?: CustomerTippingConfig | null;
+  tippingGeometry?: TippingGeometryOffsets | null;
 }
 
 interface DesignStudioModalProps {
@@ -111,6 +210,7 @@ interface DesignStudioModalProps {
   initialColorIdx?: number;
   onSaveCustomization: (result: CustomDesignResult) => void;
   initialCustomization?: CustomDesignResult | null;
+  onDraftChange?: (snapshot: StudioDraftSnapshot) => void;
 }
 
 type StudioStep = "upload" | "crop" | "loading" | "studio";
@@ -137,32 +237,40 @@ const TEXT_COLOR_PALETTE = [
   "#6366F1",
 ];
 
-// Printable Area on front & back polo/t-shirt (Percentage of garment canvas)
-const FRONT_PRINTABLE_BOUNDS = { leftPct: 26, topPct: 20, widthPct: 48, heightPct: 58 };
+// Printable Area boundaries per view (Percentage of garment preview canvas)
+const FRONT_PRINTABLE_BOUNDS = { leftPct: 26, topPct: 16, widthPct: 48, heightPct: 60 };
 const BACK_PRINTABLE_BOUNDS = { leftPct: 24, topPct: 16, widthPct: 52, heightPct: 62 };
+const LEFT_PRINTABLE_BOUNDS = { leftPct: 36, topPct: 24, widthPct: 28, heightPct: 46 };
+const RIGHT_PRINTABLE_BOUNDS = { leftPct: 36, topPct: 24, widthPct: 28, heightPct: 46 };
 
 import customizationColorsData from "@/data/customizationColors.json";
 
-// Specific 3D Garment Models for Customization (all colors from Google Sheet)
+// Specific 3D Garment Models for Customization (seed/fallback synced with backend /api/tshirt-colors)
 export const SPREADSHEET_3D_COLORS: ProductColor[] = (customizationColorsData as Array<{
   name: string;
   slug: string;
   hex: string;
   frontModelUrl: string;
   backModelUrl: string;
+  leftModelUrl?: string;
+  rightModelUrl?: string;
   s3FrontUrl: string;
   s3BackUrl: string;
+  s3LeftUrl?: string;
+  s3RightUrl?: string;
 }>).map((c) => ({
   name: c.name,
   hex: c.hex,
   image: assetUrl(c.frontModelUrl || c.s3FrontUrl),
   backImage: assetUrl(c.backModelUrl || c.s3BackUrl),
+  leftImage: c.leftModelUrl ? assetUrl(c.leftModelUrl) : c.s3LeftUrl || undefined,
+  rightImage: c.rightModelUrl ? assetUrl(c.rightModelUrl) : c.s3RightUrl || undefined,
 }));
 
 export const POLO_3D_COLORS = SPREADSHEET_3D_COLORS;
 export const AEROSOFT_3D_COLORS = SPREADSHEET_3D_COLORS;
 
-export function getPolo3DModel(colorName?: string, colorHex?: string): { front: string; back: string } {
+export function getPolo3DModel(colorName?: string, colorHex?: string): { front: string; back: string; left?: string; right?: string } {
   const name = (colorName || "").toLowerCase().trim();
   const hex = (colorHex || "").toLowerCase().trim();
 
@@ -177,6 +285,8 @@ export function getPolo3DModel(colorName?: string, colorHex?: string): { front: 
     return {
       front: assetUrl(byName.image),
       back: assetUrl(byName.backImage || byName.image),
+      left: byName.leftImage ? assetUrl(byName.leftImage) : undefined,
+      right: byName.rightImage ? assetUrl(byName.rightImage) : undefined,
     };
   }
 
@@ -186,6 +296,8 @@ export function getPolo3DModel(colorName?: string, colorHex?: string): { front: 
     return {
       front: assetUrl(byHex.image),
       back: assetUrl(byHex.backImage || byHex.image),
+      left: byHex.leftImage ? assetUrl(byHex.leftImage) : undefined,
+      right: byHex.rightImage ? assetUrl(byHex.rightImage) : undefined,
     };
   }
 
@@ -215,6 +327,33 @@ export function getPolo3DModel(colorName?: string, colorHex?: string): { front: 
   };
 }
 
+function measureCropDimensions(
+  sourceUrl: string,
+  area: CropArea
+): Promise<CropDimensions | null> {
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      const naturalWidth = img.naturalWidth || img.width;
+      const naturalHeight = img.naturalHeight || img.height;
+      const pixelX = Math.round((Math.max(0, area.x) / 100) * naturalWidth);
+      const pixelY = Math.round((Math.max(0, area.y) / 100) * naturalHeight);
+      const pixelWidth = Math.max(
+        1,
+        Math.min(naturalWidth - pixelX, Math.round((area.width / 100) * naturalWidth))
+      );
+      const pixelHeight = Math.max(
+        1,
+        Math.min(naturalHeight - pixelY, Math.round((area.height / 100) * naturalHeight))
+      );
+      resolve({ naturalWidth, naturalHeight, pixelX, pixelY, pixelWidth, pixelHeight });
+    };
+    img.onerror = () => resolve(null);
+    img.src = sourceUrl;
+  });
+}
+
 export function DesignStudioModal({
   isOpen,
   onClose,
@@ -222,21 +361,112 @@ export function DesignStudioModal({
   initialColorIdx = 0,
   onSaveCustomization,
   initialCustomization,
+  onDraftChange,
 }: DesignStudioModalProps) {
+  const { token } = useAuth();
+  const initialDraftUuid = initialCustomization?.draftUuid || null;
   const isAerosoftPolo = product.slug === "aerosoft-polo-200";
   const isPolo =
     product.slug.includes("polo") ||
     product.name.toLowerCase().includes("polo") ||
     (Array.isArray(product.collections) && product.collections.includes("polo-t-shirts"));
 
+  const [dynamicTshirtColors, setDynamicTshirtColors] = useState<ProductColor[] | null>(null);
+  const [publicTippingMeta, setPublicTippingMeta] = useState<PublicTippingConfigPayload | null>(null);
+  const [tippingConfig, setTippingConfig] = useState<CustomerTippingConfig>(
+    () => initialCustomization?.tipping || createDefaultTippingConfig()
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    fetchPublicTippingConfig(product.slug)
+      .then((meta) => {
+        if (!active || !meta) return;
+        setPublicTippingMeta(meta);
+        if (!initialCustomization?.tipping && meta.productConfig) {
+          const pc = meta.productConfig;
+          const g = meta.global;
+          setTippingConfig(
+            createDefaultTippingConfig({
+              collarType: pc.collar_tipping_enabled ? pc.collar_tipping_type : "none",
+              collarColor: pc.collar_tipping_colour || g.default_collar_color,
+              leftType: pc.left_sleeve_tipping_enabled ? pc.left_sleeve_tipping_type : "none",
+              leftColor: pc.left_sleeve_tipping_colour || g.default_left_sleeve_color,
+              rightType: pc.right_sleeve_tipping_enabled ? pc.right_sleeve_tipping_type : "none",
+              rightColor: pc.right_sleeve_tipping_colour || g.default_right_sleeve_color,
+              thickness: pc.collar_stripe_thickness || g.default_thickness || 4,
+              spacing: pc.collar_stripe_spacing || g.default_spacing || 8,
+              syncBothSleeves: g.allow_independent_sleeves ? pc.sync_both_sleeves : true,
+              syncFrontBack: g.allow_independent_front_back ? pc.sync_front_back : true,
+            })
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen, product.slug, initialCustomization?.tipping]);
+
+  const tippingGeometry: TippingGeometryOffsets | undefined =
+    publicTippingMeta?.productConfig?.geometry_config ||
+    initialCustomization?.tippingGeometry ||
+    undefined;
+
+  useEffect(() => {
+    if (!isOpen || !isAerosoftPolo) return;
+    let active = true;
+    fetchActiveTshirtColors()
+      .then((rows) => {
+        if (!active || !rows.length) return;
+        const mapped: ProductColor[] = rows.map((row) => ({
+          tshirtColorId: row.id,
+          name: row.color_name,
+          hex: row.color_code,
+          image: row.views.front || assetUrl(`/customization/tshirts/${row.color_slug}/front.png`),
+          backImage: row.views.back || assetUrl(`/customization/tshirts/${row.color_slug}/back.png`),
+          leftImage: row.views.left || undefined,
+          rightImage: row.views.right || undefined,
+          proxyFront: row.view_proxies?.front ? resolveApiMediaUrl(row.view_proxies.front) : undefined,
+          proxyBack: row.view_proxies?.back ? resolveApiMediaUrl(row.view_proxies.back) : undefined,
+          proxyLeft: row.view_proxies?.left ? resolveApiMediaUrl(row.view_proxies.left) : undefined,
+          proxyRight: row.view_proxies?.right ? resolveApiMediaUrl(row.view_proxies.right) : undefined,
+        }));
+        setDynamicTshirtColors(mapped);
+      })
+      .catch(() => {
+        // Retain static seed fallback silently if API unavailable
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, isAerosoftPolo]);
+
   const availableColors: ProductColor[] = useMemo(() => {
-    return SPREADSHEET_3D_COLORS;
-  }, []);
+    if (isAerosoftPolo) {
+      return dynamicTshirtColors && dynamicTshirtColors.length > 0
+        ? dynamicTshirtColors
+        : SPREADSHEET_3D_COLORS;
+    }
+    if (product.colors && product.colors.length > 0) {
+      return product.colors;
+    }
+    return dynamicTshirtColors && dynamicTshirtColors.length > 0
+      ? dynamicTshirtColors
+      : SPREADSHEET_3D_COLORS;
+  }, [isAerosoftPolo, dynamicTshirtColors, product.colors]);
 
   // Step state
-  const [currentStep, setCurrentStep] = useState<StudioStep>(() =>
-    initialCustomization?.frontPreviewUrl ? "studio" : "upload"
-  );
+  const [currentStep, setCurrentStep] = useState<StudioStep>(() => {
+    if (initialCustomization?.frontPreviewUrl || (initialCustomization?.frontElements?.length || 0) > 0) {
+      return "studio";
+    }
+    if (initialCustomization?.originalLogoUrl) {
+      return "crop";
+    }
+    return "upload";
+  });
 
   // Selected Garment Color
   const [selectedColorIdx, setSelectedColorIdx] = useState<number>(() => {
@@ -263,17 +493,29 @@ export function DesignStudioModal({
 
   // Upload Step State
   const [rawUploadedLogo, setRawUploadedLogo] = useState<string | null>(
-    () => initialCustomization?.frontLogoUrl || null
+    () =>
+      initialCustomization?.originalLogoUrl ||
+      initialCustomization?.frontElements?.find((e) => e.type === "logo")?.rawUploadedUrl ||
+      initialCustomization?.frontLogoUrl ||
+      null
   );
   const [uploadedLogoName, setUploadedLogoName] = useState<string>(
-    () => initialCustomization?.companyName || ""
+    () => initialCustomization?.originalLogoName || initialCustomization?.companyName || ""
+  );
+  const [croppedLogoUrl, setCroppedLogoUrl] = useState<string | null>(
+    () => initialCustomization?.croppedLogoUrl || initialCustomization?.frontLogoUrl || null
+  );
+  const [cropDimensions, setCropDimensions] = useState<CropDimensions | null>(
+    () => initialCustomization?.cropDimensions || null
   );
   const [companyNameInput, setCompanyNameInput] = useState<string>(
     () => initialCustomization?.companyName || ""
   );
-  const [additionalTextInput, setAdditionalTextInput] = useState<string>("");
+  const [additionalTextInput, setAdditionalTextInput] = useState<string>(
+    () => initialCustomization?.customText || ""
+  );
   const [isDragOverDropzone, setIsDragOverDropzone] = useState(false);
-  const [uploadTargetSide, setUploadTargetSide] = useState<"both" | "front" | "back">("both");
+  const [uploadTargetSide, setUploadTargetSide] = useState<"both" | TshirtView>("both");
 
   // User feedback toast notification
   const [studioFeedbackToast, setStudioFeedbackToast] = useState<{
@@ -288,21 +530,59 @@ export function DesignStudioModal({
     }, 3500);
   }, []);
 
-  // Crop Step State
-  const [autoRemoveBgInCrop, setAutoRemoveBgInCrop] = useState(true);
-  const [cropBox, setCropBox] = useState<CropArea>({ x: 5, y: 5, width: 90, height: 90 });
+  // Crop Step State (4 separate image stages: original -> bgRemoved -> recoloured -> cropped)
+  const [autoRemoveBgInCrop, setAutoRemoveBgInCrop] = useState<boolean>(
+    () => initialCustomization?.autoRemoveBg ?? true
+  );
+  const [bgRemovedLogo, setBgRemovedLogo] = useState<string | null>(
+    () => initialCustomization?.bgRemovedLogoUrl || null
+  );
+  const [bgRemovedSourceRef, setBgRemovedSourceRef] = useState<string | null>(
+    () =>
+      initialCustomization?.bgRemovedLogoUrl
+        ? initialCustomization?.originalLogoUrl || null
+        : null
+  );
+  const [selectedLogoColor, setSelectedLogoColor] = useState<string | null>(
+    () => initialCustomization?.logoColorHex || null
+  );
+  const [recoloredLogoUrl, setRecoloredLogoUrl] = useState<string | null>(null);
+  const [isRecoloringLogo, setIsRecoloringLogo] = useState<boolean>(false);
+  const [colorDropdownOpen, setColorDropdownOpen] = useState<boolean>(false);
+  const [logoColors, setLogoColors] = useState<LogoColorOption[]>([]);
+  const [isLoadingColors, setIsLoadingColors] = useState<boolean>(false);
+  const [colorLoadError, setColorLoadError] = useState<string | null>(null);
+  const [logoAssetId, setLogoAssetId] = useState<number | null>(
+    () => initialCustomization?.logoAssetId ?? null
+  );
+  const [logoAssetSecret, setLogoAssetSecret] = useState<string | null>(
+    () => initialCustomization?.logoAssetSecret ?? null
+  );
+  const [bgRemovalError, setBgRemovalError] = useState<string | null>(null);
+  const [cropBox, setCropBox] = useState<CropArea>(
+    () => initialCustomization?.cropArea || { x: 5, y: 5, width: 90, height: 90 }
+  );
   const [isProcessingBg, setIsProcessingBg] = useState(false);
 
-  // Studio Step State
-  const [activeSide, setActiveSide] = useState<"front" | "back">("front");
+  const bgAbortRef = useRef<AbortController | null>(null);
+  const logoUploadPromiseRef = useRef<Promise<{ id: number; guest_secret?: string | null } | null> | null>(null);
+  const colorDropdownRef = useRef<HTMLDivElement | null>(null);
+  const mobileColorDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  // Studio Step State (4 independent views: front, back, left, right)
+  const [activeSide, setActiveSide] = useState<TshirtView>(
+    () => (initialCustomization?.activeSide as TshirtView) || "front"
+  );
   const [canvasZoom, setCanvasZoom] = useState<number>(100);
   const [activeNavTab, setActiveNavTab] = useState<"product" | "text" | "logo" | "layers">("product");
 
   // Mobile Bottom Sheet State
-  const [mobileActiveTab, setMobileActiveTab] = useState<"product" | "logo" | "text" | "layers">("product");
+  const [mobileActiveTab, setMobileActiveTab] = useState<"product" | "tipping" | "logo" | "text" | "layers">("product");
 
-  // Elements State for Front and Back
+  // Independent Layer Elements per View (supports both flat arrays and structured customization.views)
   const [frontElements, setFrontElements] = useState<StudioElement[]>(() => {
+    const viewLayers = initialCustomization?.customization?.views?.front?.layers;
+    if (viewLayers && viewLayers.length > 0) return viewLayers;
     if (initialCustomization?.frontElements && initialCustomization.frontElements.length > 0) {
       return initialCustomization.frontElements;
     }
@@ -310,14 +590,67 @@ export function DesignStudioModal({
   });
 
   const [backElements, setBackElements] = useState<StudioElement[]>(() => {
+    const viewLayers = initialCustomization?.customization?.views?.back?.layers;
+    if (viewLayers && viewLayers.length > 0) return viewLayers;
     if (initialCustomization?.backElements && initialCustomization.backElements.length > 0) {
       return initialCustomization.backElements;
     }
     return [];
   });
 
-  // Selected element ID
+  const [leftElements, setLeftElements] = useState<StudioElement[]>(() => {
+    const viewLayers = initialCustomization?.customization?.views?.left?.layers;
+    if (viewLayers && viewLayers.length > 0) return viewLayers;
+    if (initialCustomization?.leftElements && initialCustomization.leftElements.length > 0) {
+      return initialCustomization.leftElements;
+    }
+    return [];
+  });
+
+  const [rightElements, setRightElements] = useState<StudioElement[]>(() => {
+    const viewLayers = initialCustomization?.customization?.views?.right?.layers;
+    if (viewLayers && viewLayers.length > 0) return viewLayers;
+    if (initialCustomization?.rightElements && initialCustomization.rightElements.length > 0) {
+      return initialCustomization.rightElements;
+    }
+    return [];
+  });
+
+  // Selected element ID & Right-Side Collapsible Accordions
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
+  const [rightAccordions, setRightAccordions] = useState<{
+    color: boolean;
+    logo: boolean;
+    text: boolean;
+    shape: boolean;
+    print: boolean;
+    layers: boolean;
+  }>({
+    color: true,
+    logo: false,
+    text: false,
+    shape: false,
+    print: false,
+    layers: false,
+  });
+
+  const toggleRightAccordion = (key: keyof typeof rightAccordions) => {
+    setRightAccordions((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const selectElementAndOpenPanel = useCallback((el: StudioElement | null) => {
+    if (!el) {
+      setSelectedElementId(null);
+      return;
+    }
+    setSelectedElementId(el.id);
+    setRightAccordions((prev) => ({
+      ...prev,
+      logo: el.type === "logo" || el.type === "image" ? true : prev.logo,
+      text: el.type === "text" ? true : prev.text,
+      shape: el.type === "shape" ? true : prev.shape,
+    }));
+  }, []);
 
   // Presets
   const [frontPreset, setFrontPreset] = useState<"Left Chest" | "Right Chest" | "Center Chest">(
@@ -326,13 +659,23 @@ export function DesignStudioModal({
   const [backPreset, setBackPreset] = useState<"Upper Back" | "Center Back" | "Full Back" | "None">(
     () => initialCustomization?.backPositionPreset || "Upper Back"
   );
+  const [sidePreset, setSidePreset] = useState<"Sleeve" | "Upper Side" | "Side Center">("Sleeve");
   const [printType, setPrintType] = useState<"Full Colour" | "White" | "Black" | "Auto">(
     () => initialCustomization?.printType || "Full Colour"
   );
 
-  // Undo / Redo History
-  const [history, setHistory] = useState<Array<{ front: StudioElement[]; back: StudioElement[] }>>([]);
+  // Undo / Redo History across all 4 views
+  const [history, setHistory] = useState<
+    Array<{
+      front: StudioElement[];
+      back: StudioElement[];
+      left: StudioElement[];
+      right: StudioElement[];
+    }>
+  >([]);
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
+  const [garmentImgStatus, setGarmentImgStatus] = useState<"loading" | "ready" | "error">("ready");
+  const [garmentFallbackSrc, setGarmentFallbackSrc] = useState<string | null>(null);
 
   // Refs
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -341,14 +684,26 @@ export function DesignStudioModal({
   const printableAreaRef = useRef<HTMLDivElement | null>(null);
   const isDraggingHandleRef = useRef<string | null>(null);
 
-  // Active elements based on active side
-  const currentElements = activeSide === "front" ? frontElements : backElements;
+  // Active elements strictly isolated by view
+  const currentElements =
+    activeSide === "front"
+      ? frontElements
+      : activeSide === "back"
+        ? backElements
+        : activeSide === "left"
+          ? leftElements
+          : rightElements;
+
   const setCurrentElements = useCallback(
     (updater: (prev: StudioElement[]) => StudioElement[]) => {
       if (activeSide === "front") {
         setFrontElements(updater);
-      } else {
+      } else if (activeSide === "back") {
         setBackElements(updater);
+      } else if (activeSide === "left") {
+        setLeftElements(updater);
+      } else {
+        setRightElements(updater);
       }
     },
     [activeSide]
@@ -360,34 +715,93 @@ export function DesignStudioModal({
     [currentElements, selectedElementId]
   );
 
-  // Determine Garment Images (Dynamic 3D Model Mapping for Customization)
+  const fallbackProductColor = useMemo(
+    () => availableColors.find((c) => Boolean(c.image)) || null,
+    [availableColors]
+  );
+
+  // Determine Garment Images (Strict product isolation: AeroSoft uses 3D 4-view models; custom products keep their own images)
   const frontGarmentImage = useMemo(() => {
-    if (activeColor?.image) {
-      return activeColor.image;
-    }
-    return getPolo3DModel(activeColor?.name, activeColor?.hex).front;
-  }, [activeColor]);
+    if (activeColor?.image) return activeColor.image;
+    if (isAerosoftPolo) return getPolo3DModel(activeColor?.name, activeColor?.hex).front;
+    return fallbackProductColor?.image || "";
+  }, [activeColor, fallbackProductColor, isAerosoftPolo]);
 
   const backGarmentImage = useMemo(() => {
-    if (activeColor?.backImage) {
-      return activeColor.backImage;
-    }
-    return getPolo3DModel(activeColor?.name, activeColor?.hex).back;
-  }, [activeColor]);
+    if (activeColor?.backImage) return activeColor.backImage;
+    if (activeColor?.image) return activeColor.image;
+    if (isAerosoftPolo) return getPolo3DModel(activeColor?.name, activeColor?.hex).back;
+    return fallbackProductColor?.backImage || fallbackProductColor?.image || "";
+  }, [activeColor, fallbackProductColor, isAerosoftPolo]);
 
-  const currentGarmentImage = activeSide === "front" ? frontGarmentImage : backGarmentImage;
-  const currentPrintableBounds = activeSide === "front" ? FRONT_PRINTABLE_BOUNDS : BACK_PRINTABLE_BOUNDS;
+  const leftGarmentImage = useMemo(() => {
+    if (activeColor?.leftImage) return activeColor.leftImage;
+    if (isAerosoftPolo) return getPolo3DModel(activeColor?.name, activeColor?.hex).left || null;
+    if (!activeColor?.image && fallbackProductColor?.leftImage) return fallbackProductColor.leftImage;
+    return null;
+  }, [activeColor, fallbackProductColor, isAerosoftPolo]);
+
+  const rightGarmentImage = useMemo(() => {
+    if (activeColor?.rightImage) return activeColor.rightImage;
+    if (isAerosoftPolo) return getPolo3DModel(activeColor?.name, activeColor?.hex).right || null;
+    if (!activeColor?.image && fallbackProductColor?.rightImage) return fallbackProductColor.rightImage;
+    return null;
+  }, [activeColor, fallbackProductColor, isAerosoftPolo]);
+
+  // Preload/lazy-cache non-selected view images cleanly whenever active color changes
+  useEffect(() => {
+    if (!isOpen) return;
+    const urls = [frontGarmentImage, backGarmentImage, leftGarmentImage, rightGarmentImage].filter(
+      (u): u is string => Boolean(u)
+    );
+    urls.forEach((src) => {
+      const preload = new window.Image();
+      preload.src = src;
+    });
+  }, [isOpen, frontGarmentImage, backGarmentImage, leftGarmentImage, rightGarmentImage]);
+
+  const currentGarmentImage = useMemo(() => {
+    if (activeSide === "front") return frontGarmentImage;
+    if (activeSide === "back") return backGarmentImage;
+    if (activeSide === "left") return leftGarmentImage || frontGarmentImage;
+    return rightGarmentImage || backGarmentImage || frontGarmentImage;
+  }, [activeSide, frontGarmentImage, backGarmentImage, leftGarmentImage, rightGarmentImage]);
+
+  const currentGarmentProxyFallback = useMemo(() => {
+    if (activeSide === "front") return activeColor?.proxyFront || null;
+    if (activeSide === "back") return activeColor?.proxyBack || null;
+    if (activeSide === "left") return activeColor?.proxyLeft || null;
+    return activeColor?.proxyRight || null;
+  }, [activeSide, activeColor]);
+
+  const currentViewMissingSideAsset =
+    (activeSide === "left" && !leftGarmentImage) ||
+    (activeSide === "right" && !rightGarmentImage);
+
+  const currentPrintableBounds =
+    activeSide === "front"
+      ? FRONT_PRINTABLE_BOUNDS
+      : activeSide === "back"
+        ? BACK_PRINTABLE_BOUNDS
+        : activeSide === "left"
+          ? LEFT_PRINTABLE_BOUNDS
+          : RIGHT_PRINTABLE_BOUNDS;
 
   // Push History
   const recordHistory = useCallback(
-    (newFront: StudioElement[], newBack: StudioElement[]) => {
+    (
+      newFront: StudioElement[],
+      newBack: StudioElement[],
+      newLeft: StudioElement[] = leftElements,
+      newRight: StudioElement[] = rightElements
+    ) => {
       setHistory((prev) => {
         const slice = prev.slice(0, historyIndex + 1);
-        return [...slice, { front: newFront, back: newBack }].slice(-20);
+        return [...slice, { front: newFront, back: newBack, left: newLeft, right: newRight }].slice(-20);
       });
       setHistoryIndex((prev) => prev + 1);
     },
-    [historyIndex]
+    [historyIndex, leftElements, rightElements]
   );
 
   const handleUndo = () => {
@@ -395,6 +809,8 @@ export function DesignStudioModal({
       const prev = history[historyIndex - 1];
       setFrontElements(prev.front);
       setBackElements(prev.back);
+      setLeftElements(prev.left || []);
+      setRightElements(prev.right || []);
       setHistoryIndex((i) => i - 1);
     }
   };
@@ -404,9 +820,275 @@ export function DesignStudioModal({
       const next = history[historyIndex + 1];
       setFrontElements(next.front);
       setBackElements(next.back);
+      setLeftElements(next.left || []);
+      setRightElements(next.right || []);
       setHistoryIndex((i) => i + 1);
     }
   };
+
+  // Base image in Crop step = AI background-removed version (if enabled & ready) else original uploaded image
+  const cropBaseLogoUrl = useMemo(() => {
+    if (!rawUploadedLogo) return null;
+    if (autoRemoveBgInCrop && bgRemovedLogo && bgRemovedSourceRef === rawUploadedLogo) {
+      return bgRemovedLogo;
+    }
+    return rawUploadedLogo;
+  }, [rawUploadedLogo, autoRemoveBgInCrop, bgRemovedLogo, bgRemovedSourceRef]);
+
+  // Active image displayed inside Crop preview & passed into Crop & Use
+  const activeCropPreviewUrl = useMemo(() => {
+    if (!cropBaseLogoUrl) return null;
+    if (selectedLogoColor && recoloredLogoUrl) {
+      return recoloredLogoUrl;
+    }
+    return cropBaseLogoUrl;
+  }, [cropBaseLogoUrl, selectedLogoColor, recoloredLogoUrl]);
+
+  const loadLogoColors = useCallback(async () => {
+    setIsLoadingColors(true);
+    setColorLoadError(null);
+    try {
+      const colors = await fetchActiveLogoColors();
+      setLogoColors(colors);
+    } catch (err) {
+      setColorLoadError(
+        err instanceof Error ? err.message : "Could not load logo colours."
+      );
+    } finally {
+      setIsLoadingColors(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    fetchActiveLogoColors()
+      .then((colors) => {
+        if (!active) return;
+        setLogoColors(colors);
+        setColorLoadError(null);
+        setIsLoadingColors(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setColorLoadError(
+          err instanceof Error ? err.message : "Could not load logo colours."
+        );
+        setIsLoadingColors(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  const selectedLogoColorObj = useMemo(
+    () =>
+      selectedLogoColor
+        ? logoColors.find(
+            (c) => c.hex.toUpperCase() === selectedLogoColor.toUpperCase()
+          ) || null
+        : null,
+    [selectedLogoColor, logoColors]
+  );
+
+  // Close Logo Colour dropdown on outside click
+  useEffect(() => {
+    if (!colorDropdownOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      const inDesktop = colorDropdownRef.current?.contains(target);
+      const inMobile = mobileColorDropdownRef.current?.contains(target);
+      if (!inDesktop && !inMobile) {
+        setColorDropdownOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [colorDropdownOpen]);
+
+  // Run AI background removal for a given source image, caching result to prevent duplicate calls
+  const triggerAiBackgroundRemoval = useCallback(
+    async (sourceUrl: string, fileName?: string) => {
+      if (!sourceUrl) return null;
+      if (bgRemovedLogo && bgRemovedSourceRef === sourceUrl) {
+        return bgRemovedLogo;
+      }
+
+      if (bgAbortRef.current) {
+        bgAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      bgAbortRef.current = controller;
+
+      setIsProcessingBg(true);
+      setBgRemovalError(null);
+      try {
+        let activeAssetId = logoAssetId;
+        let activeAssetSecret = logoAssetSecret;
+        if (!activeAssetId && logoUploadPromiseRef.current) {
+          const uploadedMeta = await logoUploadPromiseRef.current.catch(() => null);
+          if (uploadedMeta?.id) {
+            activeAssetId = uploadedMeta.id;
+            activeAssetSecret = uploadedMeta.guest_secret || activeAssetSecret;
+          }
+        }
+        if (controller.signal.aborted) return null;
+
+        const res = await removeBackgroundAI(sourceUrl, {
+          fileName: fileName || uploadedLogoName || "logo.png",
+          signal: controller.signal,
+          logoAssetId: activeAssetId,
+          guestSecret: activeAssetSecret,
+          token,
+          draftUuid: initialDraftUuid,
+        });
+        if (controller.signal.aborted) return null;
+        setBgRemovedLogo(res.imageDataUrl);
+        setBgRemovedSourceRef(sourceUrl);
+        return res.imageDataUrl;
+      } catch (err) {
+        if (controller.signal.aborted) return null;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "AI background removal failed. Restored original image.";
+        setBgRemovalError(msg);
+        setAutoRemoveBgInCrop(false);
+        showFeedback(msg, "error");
+        return null;
+      } finally {
+        if (bgAbortRef.current === controller) {
+          bgAbortRef.current = null;
+          setIsProcessingBg(false);
+        }
+      }
+    },
+    [
+      bgRemovedLogo,
+      bgRemovedSourceRef,
+      uploadedLogoName,
+      showFeedback,
+      logoAssetId,
+      logoAssetSecret,
+      token,
+      initialDraftUuid,
+    ]
+  );
+
+  // Re-generate recoloured preview ALWAYS from the clean base image (never from previously recoloured output)
+  useEffect(() => {
+    if (!cropBaseLogoUrl || !selectedLogoColor) {
+      return;
+    }
+    let cancelled = false;
+    recolorLogoImage(cropBaseLogoUrl, selectedLogoColor)
+      .then((recolored) => {
+        if (!cancelled) {
+          setRecoloredLogoUrl(recolored);
+          setIsRecoloringLogo(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setIsRecoloringLogo(false);
+          showFeedback("Could not apply colour to this logo.", "error");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cropBaseLogoUrl, selectedLogoColor, showFeedback]);
+
+  // Auto-persist studio draft changes (debounced) so mid-design state survives refresh/auth
+  const hasActiveTipping =
+    tippingConfig.collar.type !== "none" ||
+    tippingConfig.leftSleeve.type !== "none" ||
+    tippingConfig.rightSleeve.type !== "none";
+
+  useEffect(() => {
+    if (!isOpen || !onDraftChange || currentStep === "loading") return;
+    if (
+      !rawUploadedLogo &&
+      frontElements.length === 0 &&
+      backElements.length === 0 &&
+      leftElements.length === 0 &&
+      rightElements.length === 0 &&
+      !hasActiveTipping &&
+      !companyNameInput.trim() &&
+      !additionalTextInput.trim()
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      onDraftChange({
+        studioStep: currentStep,
+        rawUploadedLogo,
+        uploadedLogoName,
+        bgRemovedLogoUrl: bgRemovedLogo,
+        logoColorHex: selectedLogoColor,
+        selectedColorId: selectedLogoColorObj?.id ?? initialCustomization?.selectedColorId ?? null,
+        logoAssetId,
+        logoAssetSecret,
+        croppedLogoUrl,
+        cropArea: cropBox,
+        cropDimensions,
+        autoRemoveBgInCrop,
+        companyNameInput,
+        additionalTextInput,
+        colorName: activeColor.name,
+        colorHex: activeColor.hex,
+        activeSide,
+        frontPreset,
+        backPreset,
+        printType,
+        frontElements,
+        backElements,
+        leftElements,
+        rightElements,
+        customization: {
+          views: {
+            front: { layers: frontElements },
+            back: { layers: backElements },
+            left: { layers: leftElements },
+            right: { layers: rightElements },
+          },
+        },
+        tipping: tippingConfig,
+        tippingGeometry: tippingGeometry || null,
+      });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [
+    isOpen,
+    onDraftChange,
+    currentStep,
+    rawUploadedLogo,
+    uploadedLogoName,
+    bgRemovedLogo,
+    selectedLogoColor,
+    selectedLogoColorObj?.id,
+    initialCustomization?.selectedColorId,
+    logoAssetId,
+    logoAssetSecret,
+    croppedLogoUrl,
+    cropBox,
+    cropDimensions,
+    autoRemoveBgInCrop,
+    companyNameInput,
+    additionalTextInput,
+    activeColor,
+    activeSide,
+    frontPreset,
+    backPreset,
+    printType,
+    frontElements,
+    backElements,
+    leftElements,
+    rightElements,
+    hasActiveTipping,
+    tippingConfig,
+    tippingGeometry,
+  ]);
 
   // Lock body scroll when modal is open
   useEffect(() => {
@@ -459,18 +1141,53 @@ export function DesignStudioModal({
   const handleFileUpload = (file: File) => {
     if (!file) return;
     const allowedTypes = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/svg+xml"];
-    if (!allowedTypes.includes(file.type) && !file.name.endsWith(".svg")) {
-      alert("Please upload a valid image file (PNG, JPG, JPEG, WEBP, or SVG).");
+    if (!allowedTypes.includes(file.type) && !file.name.match(/\.(png|jpe?g|webp|svg)$/i)) {
+      showFeedback("Please upload a valid image file (PNG, JPG, JPEG, WEBP, or SVG).", "error");
       return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      showFeedback("File size exceeds 25 MB limit. Please choose a smaller logo.", "error");
+      return;
+    }
+
+    if (bgAbortRef.current) {
+      bgAbortRef.current.abort();
+      bgAbortRef.current = null;
     }
 
     const reader = new FileReader();
     reader.onload = (e) => {
       if (e.target?.result) {
-        setRawUploadedLogo(e.target.result as string);
+        const uploadedDataUrl = e.target.result as string;
+        setRawUploadedLogo(uploadedDataUrl);
         setUploadedLogoName(file.name);
+        setBgRemovedLogo(null);
+        setBgRemovedSourceRef(null);
+        setBgRemovalError(null);
+        setSelectedLogoColor(null);
+        setRecoloredLogoUrl(null);
+        setLogoAssetId(null);
+        setLogoAssetSecret(null);
+        setColorDropdownOpen(false);
         setCropBox({ x: 5, y: 5, width: 90, height: 90 });
         setCurrentStep("crop");
+
+        const uploadPromise = uploadOriginalLogoToBackend(uploadedDataUrl, {
+          fileName: file.name,
+          draftUuid: initialCustomization?.draftUuid || null,
+          token,
+        }).then((uploadedMeta) => {
+          if (uploadedMeta?.id) {
+            setLogoAssetId(uploadedMeta.id);
+            setLogoAssetSecret(uploadedMeta.guest_secret || null);
+          }
+          return uploadedMeta;
+        });
+        logoUploadPromiseRef.current = uploadPromise;
+
+        if (autoRemoveBgInCrop) {
+          void triggerAiBackgroundRemoval(uploadedDataUrl, file.name);
+        }
 
         logCustomerActivity({
           activityType: "LOGO_UPLOAD",
@@ -576,83 +1293,181 @@ export function DesignStudioModal({
     window.addEventListener("pointerup", onPointerUp);
   };
 
+  // Handle Remove Background toggle in Crop modal
+  const handleToggleCropBgRemoval = async () => {
+    if (isProcessingBg || !rawUploadedLogo) return;
+    const nextEnabled = !autoRemoveBgInCrop;
+    setAutoRemoveBgInCrop(nextEnabled);
+    setBgRemovalError(null);
+
+    if (nextEnabled) {
+      if (!bgRemovedLogo || bgRemovedSourceRef !== rawUploadedLogo) {
+        await triggerAiBackgroundRemoval(rawUploadedLogo, uploadedLogoName);
+      }
+    }
+  };
+
+  const handleSelectLogoColor = (hex: string | null) => {
+    if (hex && cropBaseLogoUrl) {
+      setIsRecoloringLogo(true);
+    } else {
+      setIsRecoloringLogo(false);
+      setRecoloredLogoUrl(null);
+    }
+    setSelectedLogoColor(hex);
+    setColorDropdownOpen(false);
+  };
+
   // Confirm Crop & Proceed to Step 3 (Loading)
   const handleConfirmCropAndUse = async () => {
-    if (!rawUploadedLogo) return;
+    if (!rawUploadedLogo || isProcessingBg) return;
 
     setCurrentStep("loading");
 
     try {
-      // 1. Crop image
-      const croppedUrl = await cropImageCanvas(rawUploadedLogo, cropBox);
-
-      // 2. Auto Background removal if enabled
-      let finalLogoUrl = croppedUrl;
+      // 1. Ensure background-removed base image is ready if Remove Background is enabled
+      let baseSource = rawUploadedLogo;
       if (autoRemoveBgInCrop) {
-        finalLogoUrl = await removeBackgroundCanvas(croppedUrl, 35);
-      }
-
-      // 1. Initialize logo element on the front side (Left Chest default)
-      const frontLogoEl: StudioElement = {
-        id: `logo_front_${Date.now()}`,
-        type: "logo",
-        name: uploadedLogoName || "Uploaded Logo",
-        x: 60, // Left Chest default (wearer's left = viewer's right)
-        y: 24,
-        width: 32,
-        height: 28,
-        rotation: 0,
-        opacity: 1,
-        locked: false,
-        visible: true,
-        imageUrl: finalLogoUrl,
-        rawUploadedUrl: rawUploadedLogo,
-        hasRemovedBg: autoRemoveBgInCrop,
-        isEnhanced: false,
-      };
-
-      // 2. Initialize logo element on the back side as well (Upper Back center default)
-      const backLogoEl: StudioElement = {
-        id: `logo_back_${Date.now() + 1}`,
-        type: "logo",
-        name: uploadedLogoName || "Uploaded Logo",
-        x: 25, // Upper Back center default
-        y: 14,
-        width: 50,
-        height: 26,
-        rotation: 0,
-        opacity: 1,
-        locked: false,
-        visible: true,
-        imageUrl: finalLogoUrl,
-        rawUploadedUrl: rawUploadedLogo,
-        hasRemovedBg: autoRemoveBgInCrop,
-        isEnhanced: false,
-      };
-
-      let newFront = [...frontElements];
-      let newBack = [...backElements];
-
-      if (uploadTargetSide === "back") {
-        newBack = [...newBack.filter((e) => e.type !== "logo"), backLogoEl];
-        setSelectedElementId(backLogoEl.id);
-      } else if (uploadTargetSide === "front") {
-        newFront = [...newFront.filter((e) => e.type !== "logo"), frontLogoEl];
-        if (!newBack.some((e) => e.type === "logo")) {
-          newBack.push(backLogoEl);
+        if (bgRemovedLogo && bgRemovedSourceRef === rawUploadedLogo) {
+          baseSource = bgRemovedLogo;
+        } else {
+          const processedBg = await triggerAiBackgroundRemoval(rawUploadedLogo, uploadedLogoName);
+          if (processedBg) baseSource = processedBg;
         }
-        setSelectedElementId(frontLogoEl.id);
-      } else {
-        // "both" (default on first upload)
-        newFront = [...newFront.filter((e) => e.type !== "logo"), frontLogoEl];
-        newBack = [...newBack.filter((e) => e.type !== "logo"), backLogoEl];
-        setSelectedElementId(activeSide === "front" ? frontLogoEl.id : backLogoEl.id);
       }
 
-      // Add company name text if provided in Step 1
-      if (companyNameInput.trim() && !newFront.some((e) => e.type === "text" && e.name === "Company Name")) {
-        const textEl: StudioElement = {
-          id: `text_${Date.now()}`,
+      // 2. Apply selected colour on top of the clean base image (if a colour was chosen)
+      let sourceForCrop = baseSource;
+      if (selectedLogoColor) {
+        sourceForCrop = await recolorLogoImage(baseSource, selectedLogoColor);
+        setRecoloredLogoUrl(sourceForCrop);
+      }
+
+      // 3. Crop at full natural resolution preserving transparency and colour
+      const [croppedUrl, measuredDims] = await Promise.all([
+        cropImageCanvas(sourceForCrop, cropBox),
+        measureCropDimensions(sourceForCrop, cropBox),
+      ]);
+      setCropDimensions(measuredDims);
+      setCroppedLogoUrl(croppedUrl);
+
+      let activeAssetId = logoAssetId;
+      let activeAssetSecret = logoAssetSecret;
+      if (!activeAssetId && logoUploadPromiseRef.current) {
+        const uploadedMeta = await logoUploadPromiseRef.current.catch(() => null);
+        if (uploadedMeta?.id) {
+          activeAssetId = uploadedMeta.id;
+          activeAssetSecret = uploadedMeta.guest_secret || activeAssetSecret;
+        }
+      }
+      if (activeAssetId) {
+        void saveFinalLogoToBackend(activeAssetId, croppedUrl, {
+          selectedColorId:
+            selectedLogoColorObj?.id ??
+            initialCustomization?.selectedColorId ??
+            null,
+          backgroundRemoved: autoRemoveBgInCrop,
+          draftUuid: initialCustomization?.draftUuid || null,
+          guestSecret: activeAssetSecret,
+          token,
+        });
+      }
+
+      // 4. Append a brand-new independent logo element onto the target view (NEVER overwrite existing logos)
+      const makeSideLogoEl = (sideName: TshirtView, ts: number, existingOnView: StudioElement[]): StudioElement => {
+        const existingLogosCount = existingOnView.filter((el) => el.type === "logo").length;
+        const baseWidthPct =
+          sideName === "front" ? 22 : sideName === "back" ? 46 : 48;
+        const imgAspect =
+          measuredDims && measuredDims.pixelHeight > 0
+            ? Math.max(0.25, Math.min(4, measuredDims.pixelWidth / measuredDims.pixelHeight))
+            : 1;
+        const physArea = PRINTABLE_PHYSICAL_CM[sideName] || PRINTABLE_PHYSICAL_CM.front;
+        const calcWidthCm = (baseWidthPct / 100) * physArea.widthCm;
+        const calcHeightCm = calcWidthCm / imgAspect;
+        const rawHeightPct = (calcHeightCm / physArea.heightCm) * 100;
+        const boundedHeightPct = Math.max(8, Math.min(75, Number(rawHeightPct.toFixed(2))));
+
+        // Upper-chest symmetrical default on Front, staggered cleanly when adding Logo #2, #3, ...
+        let defaultX = sideName === "front" ? 59 : sideName === "back" ? 27 : 26;
+        let defaultY = sideName === "front" ? 12 : sideName === "back" ? 14 : 16;
+
+        if (sideName === "front") {
+          if (existingLogosCount === 1) {
+            defaultX = 19; // Second front logo auto-places on symmetrical Right Chest
+            defaultY = 12;
+          } else if (existingLogosCount >= 2) {
+            defaultX = Math.min(68, 28 + ((existingLogosCount - 2) % 4) * 6);
+            defaultY = Math.min(70, 26 + ((existingLogosCount - 2) % 4) * 6);
+          }
+        } else if (existingLogosCount > 0) {
+          defaultX = Math.min(70, defaultX + (existingLogosCount % 4) * 6);
+          defaultY = Math.min(70, defaultY + (existingLogosCount % 4) * 8);
+        }
+
+        const phys = pctToPhysicalCm(baseWidthPct, boundedHeightPct, sideName);
+        return {
+          id: `logo_${sideName}_${ts}_${Math.random().toString(36).slice(2, 6)}`,
+          type: "logo",
+          name: uploadedLogoName || `Logo ${existingLogosCount + 1}`,
+          x: defaultX,
+          y: defaultY,
+          width: baseWidthPct,
+          height: boundedHeightPct,
+          widthCm: phys.widthCm,
+          heightCm: phys.heightCm,
+          aspectLocked: true,
+          rotation: 0,
+          opacity: 1,
+          locked: false,
+          visible: true,
+          imageUrl: croppedUrl,
+          rawUploadedUrl: rawUploadedLogo,
+          bgRemovedUrl: autoRemoveBgInCrop ? baseSource : undefined,
+          logoColorHex: selectedLogoColor,
+          hasRemovedBg: autoRemoveBgInCrop,
+          isEnhanced: false,
+        };
+      };
+
+      const ts = Date.now();
+      const targetSide: TshirtView =
+        uploadTargetSide === "both" ? activeSide : uploadTargetSide;
+
+      const newFront = [...frontElements];
+      const newBack = [...backElements];
+      const newLeft = [...leftElements];
+      const newRight = [...rightElements];
+
+      const existingTargetArr =
+        targetSide === "back"
+          ? newBack
+          : targetSide === "left"
+            ? newLeft
+            : targetSide === "right"
+              ? newRight
+              : newFront;
+
+      const logoEl = makeSideLogoEl(targetSide, ts, existingTargetArr);
+      existingTargetArr.push(logoEl);
+      selectElementAndOpenPanel(logoEl);
+
+      // Add company name / custom slogan to target view when entered in Step 1
+      const targetArr =
+        targetSide === "back"
+          ? newBack
+          : targetSide === "left"
+            ? newLeft
+            : targetSide === "right"
+              ? newRight
+              : newFront;
+
+      if (
+        companyNameInput.trim() &&
+        !targetArr.some((e) => e.type === "text" && e.name === "Company Name")
+      ) {
+        targetArr.push({
+          id: `text_${ts + 1}`,
           type: "text",
           name: "Company Name",
           x: 20,
@@ -669,15 +1484,40 @@ export function DesignStudioModal({
           color: "#FFFFFF",
           bold: true,
           align: "center",
-        };
-        newFront.push(textEl);
+        });
+      }
+
+      if (
+        additionalTextInput.trim() &&
+        !targetArr.some((e) => e.type === "text" && e.name === "Custom Text")
+      ) {
+        targetArr.push({
+          id: `text_slogan_${ts + 2}`,
+          type: "text",
+          name: "Custom Text",
+          x: 18,
+          y: companyNameInput.trim() ? 80 : 65,
+          width: 64,
+          height: 16,
+          rotation: 0,
+          opacity: 1,
+          locked: false,
+          visible: true,
+          text: additionalTextInput.trim(),
+          fontFamily: "Poppins",
+          fontSize: 18,
+          color: "#FFFFFF",
+          bold: false,
+          align: "center",
+        });
       }
 
       setFrontElements(newFront);
       setBackElements(newBack);
-      recordHistory(newFront, newBack);
+      setLeftElements(newLeft);
+      setRightElements(newRight);
+      recordHistory(newFront, newBack, newLeft, newRight);
 
-      // Smooth realistic transition after processing
       setTimeout(() => {
         setCurrentStep("studio");
       }, 900);
@@ -686,90 +1526,74 @@ export function DesignStudioModal({
     }
   };
 
-  // Dedicated side-switching function that preserves independent elements and synchronizes logo
-  const handleSwitchSide = useCallback(
-    (targetSide: "front" | "back") => {
-      setActiveSide(targetSide);
-      setSelectedElementId(null);
+  // Strict 4-view switching preserving independent elements per view
+  const handleSwitchSide = useCallback((targetSide: TshirtView) => {
+    setActiveSide(targetSide);
+    setSelectedElementId(null);
+    setGarmentFallbackSrc(null);
+    setGarmentImgStatus("loading");
+  }, []);
 
-      if (targetSide === "back") {
-        setBackElements((prevBack) => {
-          const hasBackLogo = prevBack.some((el) => el.type === "logo");
-          if (hasBackLogo) return prevBack;
+  const applySidePreset = (preset: "Sleeve" | "Upper Side" | "Side Center") => {
+    setSidePreset(preset);
+    const setter = activeSide === "left" ? setLeftElements : setRightElements;
+    const coords =
+      preset === "Sleeve"
+        ? { x: 24, y: 10, width: 52, height: 34 }
+        : preset === "Upper Side"
+          ? { x: 22, y: 26, width: 56, height: 36 }
+          : { x: 20, y: 46, width: 60, height: 38 };
 
-          const frontLogo = frontElements.find((el) => el.type === "logo");
-          if (frontLogo) {
-            const syncedBackLogo: StudioElement = {
-              ...frontLogo,
-              id: `logo_back_${Date.now()}`,
-              x: 25,
-              y: 14,
-              width: 50,
-              height: 26,
-              rotation: 0,
-              opacity: frontLogo.opacity ?? 1,
-              locked: false,
-              visible: true,
-            };
-            return [...prevBack, syncedBackLogo];
-          }
-          return prevBack;
-        });
-      } else {
-        setFrontElements((prevFront) => {
-          const hasFrontLogo = prevFront.some((el) => el.type === "logo");
-          if (hasFrontLogo) return prevFront;
-
-          const backLogo = backElements.find((el) => el.type === "logo");
-          if (backLogo) {
-            const syncedFrontLogo: StudioElement = {
-              ...backLogo,
-              id: `logo_front_${Date.now()}`,
-              x: 60,
-              y: 24,
-              width: 32,
-              height: 28,
-              rotation: 0,
-              opacity: backLogo.opacity ?? 1,
-              locked: false,
-              visible: true,
-            };
-            return [...prevFront, syncedFrontLogo];
-          }
-          return prevFront;
-        });
-      }
-    },
-    [frontElements, backElements]
-  );
+    setter((prev) =>
+      prev.map((el) => (el.type === "logo" ? { ...el, ...coords } : el))
+    );
+  };
 
   // ========================================================
   // STEP 4 & 5: Quick Design Presets
   // ========================================================
   const applyFrontPreset = (preset: "Left Chest" | "Right Chest" | "Center Chest") => {
     setFrontPreset(preset);
-    const logoIndex = frontElements.findIndex((el) => el.type === "logo");
+    // Move ONLY the currently selected front logo, or the latest front logo if none selected
+    const selectedFrontLogoIdx = selectedElementId
+      ? frontElements.findIndex((el) => el.id === selectedElementId && (el.type === "logo" || el.type === "image"))
+      : -1;
+    let logoIndex = selectedFrontLogoIdx;
+    if (logoIndex === -1) {
+      for (let i = frontElements.length - 1; i >= 0; i--) {
+        if (frontElements[i].type === "logo" || frontElements[i].type === "image") {
+          logoIndex = i;
+          break;
+        }
+      }
+    }
     if (logoIndex === -1) return;
 
-    let targetX = 60;
-    let targetY = 26;
-    let targetW = 30;
-    let targetH = 26;
+    // Symmetrical upper-chest coordinates matching real polo chest placement
+    let targetX = 59;
+    let targetY = 12;
+    let targetW = 22;
+    let targetH = 18;
 
     if (preset === "Right Chest") {
-      targetX = 14;
-      targetY = 26;
-      targetW = 30;
-      targetH = 26;
+      targetX = 19;
+      targetY = 12;
+      targetW = 22;
+      targetH = 18;
     } else if (preset === "Center Chest") {
-      targetX = 25;
-      targetY = 32;
-      targetW = 50;
-      targetH = 36;
+      targetX = 28;
+      targetY = 20;
+      targetW = 44;
+      targetH = 32;
     }
 
+    const phys = pctToPhysicalCm(targetW, targetH, "front");
     setFrontElements((prev) =>
-      prev.map((el, i) => (i === logoIndex ? { ...el, x: targetX, y: targetY, width: targetW, height: targetH } : el))
+      prev.map((el, i) =>
+        i === logoIndex
+          ? { ...el, x: targetX, y: targetY, width: targetW, height: targetH, widthCm: phys.widthCm, heightCm: phys.heightCm }
+          : el
+      )
     );
   };
 
@@ -780,14 +1604,14 @@ export function DesignStudioModal({
       return;
     }
 
-    let targetX = 25;
+    let targetX = 27;
     let targetY = 14;
-    let targetW = 50;
+    let targetW = 46;
     let targetH = 26;
 
     if (preset === "Center Back") {
       targetX = 20;
-      targetY = 32;
+      targetY = 30;
       targetW = 60;
       targetH = 36;
     } else if (preset === "Full Back") {
@@ -797,12 +1621,26 @@ export function DesignStudioModal({
       targetH = 68;
     }
 
-    // If back has logo, adjust it; if empty, reuse front logo
+    const phys = pctToPhysicalCm(targetW, targetH, "back");
+    // Move ONLY selected back logo or latest back logo; clone front logo if back has none
     setBackElements((prev) => {
-      const existingLogo = prev.find((el) => el.type === "logo");
-      if (existingLogo) {
-        return prev.map((el) =>
-          el.id === existingLogo.id ? { ...el, x: targetX, y: targetY, width: targetW, height: targetH } : el
+      const selIdx = selectedElementId
+        ? prev.findIndex((el) => el.id === selectedElementId && (el.type === "logo" || el.type === "image"))
+        : -1;
+      let targetIdx = selIdx;
+      if (targetIdx === -1) {
+        for (let i = prev.length - 1; i >= 0; i--) {
+          if (prev[i].type === "logo" || prev[i].type === "image") {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+      if (targetIdx !== -1) {
+        return prev.map((el, i) =>
+          i === targetIdx
+            ? { ...el, x: targetX, y: targetY, width: targetW, height: targetH, widthCm: phys.widthCm, heightCm: phys.heightCm }
+            : el
         );
       }
 
@@ -815,6 +1653,8 @@ export function DesignStudioModal({
           y: targetY,
           width: targetW,
           height: targetH,
+          widthCm: phys.widthCm,
+          heightCm: phys.heightCm,
         };
         return [...prev, cloned];
       }
@@ -852,7 +1692,7 @@ export function DesignStudioModal({
     };
 
     setCurrentElements((prev) => [...prev, newText]);
-    setSelectedElementId(newText.id);
+    selectElementAndOpenPanel(newText);
     showFeedback("Text element added to canvas!", "success");
   };
 
@@ -892,7 +1732,7 @@ export function DesignStudioModal({
     };
 
     setCurrentElements((prev) => [...prev, newText]);
-    setSelectedElementId(newText.id);
+    selectElementAndOpenPanel(newText);
     showFeedback(
       isPhoneOrWeb ? `Added editable ${presetText} to canvas!` : `Added "${presetText}" to design!`,
       "success"
@@ -930,7 +1770,7 @@ export function DesignStudioModal({
     };
 
     setCurrentElements((prev) => [...prev, newCurved]);
-    setSelectedElementId(newCurved.id);
+    selectElementAndOpenPanel(newCurved);
     showFeedback("Added Curved Text along arc!", "success");
   };
 
@@ -971,25 +1811,28 @@ export function DesignStudioModal({
     };
 
     setCurrentElements((prev) => [...prev, newShape]);
-    setSelectedElementId(newShape.id);
+    selectElementAndOpenPanel(newShape);
     showFeedback(`Added ${label} shape to design!`, "success");
   };
 
   // Duplicate element
-  const handleDuplicateElement = (elementId: string) => {
-    const target = currentElements.find((e) => e.id === elementId);
-    if (!target) return;
-    const cloned: StudioElement = {
-      ...target,
-      id: `${target.type}_${Date.now()}`,
-      name: `${target.name} (Copy)`,
-      x: Math.min(80, target.x + 4),
-      y: Math.min(80, target.y + 4),
-    };
-    setCurrentElements((prev) => [...prev, cloned]);
-    setSelectedElementId(cloned.id);
-    showFeedback("Element duplicated!", "success");
-  };
+  const handleDuplicateElement = useCallback(
+    (elementId: string) => {
+      const target = currentElements.find((e) => e.id === elementId);
+      if (!target) return;
+      const cloned: StudioElement = {
+        ...target,
+        id: `${target.type}_copy_${currentElements.length + 1}_${target.id.slice(-4)}`,
+        name: `${target.name} (Copy)`,
+        x: Math.min(80, target.x + 4),
+        y: Math.min(80, target.y + 4),
+      };
+      setCurrentElements((prev) => [...prev, cloned]);
+      selectElementAndOpenPanel(cloned);
+      showFeedback("Element duplicated!", "success");
+    },
+    [currentElements, selectElementAndOpenPanel, setCurrentElements, showFeedback]
+  );
 
   // Layer Reordering
   const handleMoveLayer = (elementId: string, direction: "up" | "down") => {
@@ -1045,7 +1888,7 @@ export function DesignStudioModal({
         visible: true,
       };
       setCurrentElements((prev) => [...prev, imgEl]);
-      setSelectedElementId(imgEl.id);
+      selectElementAndOpenPanel(imgEl);
       showFeedback("Custom image added to design canvas!", "success");
     };
     reader.readAsDataURL(file);
@@ -1057,8 +1900,8 @@ export function DesignStudioModal({
     e.preventDefault();
     e.stopPropagation();
 
-    setSelectedElementId(elementId);
-    const el = currentElements.find((item) => item.id === elementId);
+    const el = currentElements.find((item) => item.id === elementId) || null;
+    selectElementAndOpenPanel(el);
     if (!el || el.locked) return;
 
     const startX = e.clientX;
@@ -1146,7 +1989,14 @@ export function DesignStudioModal({
             y = newY;
           }
 
-          return { ...item, x, y, width: w, height: h };
+          return {
+            ...item,
+            x,
+            y,
+            width: w,
+            height: h,
+            ...pctToPhysicalCm(w, h, activeSide),
+          };
         })
       );
     };
@@ -1178,30 +2028,53 @@ export function DesignStudioModal({
     );
   };
 
-  // Toggle Background Removal for Selected Logo
+  // Toggle Background Removal for Selected Logo inside Studio (uses AI + preserves colour & crop)
   const handleToggleBgRemoval = async (elementId: string) => {
     const el = currentElements.find((item) => item.id === elementId);
     if (!el || el.type !== "logo" || !el.imageUrl) return;
 
     setIsProcessingBg(true);
     try {
+      const origUrl = el.rawUploadedUrl || el.imageUrl;
       if (el.hasRemovedBg) {
-        // Restore raw
+        // Restore original (re-applying crop & colour if applicable)
+        let restored = origUrl;
+        if (el.logoColorHex) {
+          restored = await recolorLogoImage(restored, el.logoColorHex);
+        }
+        const cropped = await cropImageCanvas(restored, cropBox);
+        setAutoRemoveBgInCrop(false);
         setCurrentElements((prev) =>
           prev.map((item) =>
-            item.id === elementId
-              ? { ...item, imageUrl: item.rawUploadedUrl || item.imageUrl, hasRemovedBg: false }
-              : item
+            item.id === elementId ? { ...item, imageUrl: cropped, hasRemovedBg: false } : item
           )
         );
       } else {
-        const transparentUrl = await removeBackgroundCanvas(el.rawUploadedUrl || el.imageUrl, 35);
+        const bgRemoved =
+          el.bgRemovedUrl ||
+          (bgRemovedLogo && bgRemovedSourceRef === origUrl
+            ? bgRemovedLogo
+            : await triggerAiBackgroundRemoval(origUrl, el.name));
+        if (!bgRemoved) return;
+        let nextBase = bgRemoved;
+        if (el.logoColorHex) {
+          nextBase = await recolorLogoImage(nextBase, el.logoColorHex);
+        }
+        const cropped = await cropImageCanvas(nextBase, cropBox);
+        setAutoRemoveBgInCrop(true);
         setCurrentElements((prev) =>
           prev.map((item) =>
-            item.id === elementId ? { ...item, imageUrl: transparentUrl, hasRemovedBg: true } : item
+            item.id === elementId
+              ? { ...item, imageUrl: cropped, bgRemovedUrl: bgRemoved, hasRemovedBg: true }
+              : item
           )
         );
       }
+    } catch (err) {
+      showFeedback(
+        err instanceof Error ? err.message : "Could not toggle AI background removal.",
+        "error"
+      );
     } finally {
       setIsProcessingBg(false);
     }
@@ -1234,22 +2107,48 @@ export function DesignStudioModal({
   const handleStudioDownloadMockup = async () => {
     setIsDownloadingMockup(true);
     try {
-      const frontComposite = await generateCompositeGarment(
-        frontGarmentImage,
-        FRONT_PRINTABLE_BOUNDS,
-        frontElements.filter((el) => el.visible)
-      );
-
-      const backComposite = await generateCompositeGarment(
-        backGarmentImage,
-        BACK_PRINTABLE_BOUNDS,
-        backElements.filter((el) => el.visible)
-      );
+      const overlayAssets = publicTippingMeta?.productConfig?.overlay_assets;
+      const [frontComposite, backComposite, leftComposite, rightComposite] = await Promise.all([
+        generateCompositeGarment(
+          frontGarmentImage,
+          FRONT_PRINTABLE_BOUNDS,
+          frontElements.filter((el) => el.visible),
+          activeColor?.proxyFront,
+          { view: "front", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.frontCollarMaskUrl || overlayAssets?.frontMockupUrl || null }
+        ),
+        generateCompositeGarment(
+          backGarmentImage,
+          BACK_PRINTABLE_BOUNDS,
+          backElements.filter((el) => el.visible),
+          activeColor?.proxyBack,
+          { view: "back", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.backCollarMaskUrl || overlayAssets?.backMockupUrl || null }
+        ),
+        leftGarmentImage
+          ? generateCompositeGarment(
+              leftGarmentImage,
+              LEFT_PRINTABLE_BOUNDS,
+              leftElements.filter((el) => el.visible),
+              activeColor?.proxyLeft,
+              { view: "left", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.leftSleeveMaskUrl || null }
+            )
+          : Promise.resolve(null),
+        rightGarmentImage
+          ? generateCompositeGarment(
+              rightGarmentImage,
+              RIGHT_PRINTABLE_BOUNDS,
+              rightElements.filter((el) => el.visible),
+              activeColor?.proxyRight,
+              { view: "right", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.rightSleeveMaskUrl || null }
+            )
+          : Promise.resolve(null),
+      ]);
 
       await generateAndDownloadBrandedMockup({
         productName: product.name,
         frontImageUrl: frontComposite,
         backImageUrl: backComposite,
+        leftImageUrl: leftComposite,
+        rightImageUrl: rightComposite,
         colorName: activeColor.name,
         companyName: companyNameInput || frontElements.find((el) => el.type === "text")?.text || "",
       });
@@ -1268,24 +2167,49 @@ export function DesignStudioModal({
   const handleDoneAndSave = async () => {
     setIsSavingDone(true);
     try {
-      // Generate High-Res Front Composite
-      const frontComposite = await generateCompositeGarment(
-        frontGarmentImage,
-        FRONT_PRINTABLE_BOUNDS,
-        frontElements.filter((el) => el.visible)
-      );
-
-      // Generate High-Res Back Composite
-      const backComposite = await generateCompositeGarment(
-        backGarmentImage,
-        BACK_PRINTABLE_BOUNDS,
-        backElements.filter((el) => el.visible)
-      );
+      const overlayAssets = publicTippingMeta?.productConfig?.overlay_assets;
+      const [frontComposite, backComposite, leftComposite, rightComposite] = await Promise.all([
+        generateCompositeGarment(
+          frontGarmentImage,
+          FRONT_PRINTABLE_BOUNDS,
+          frontElements.filter((el) => el.visible),
+          activeColor?.proxyFront,
+          { view: "front", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.frontCollarMaskUrl || overlayAssets?.frontMockupUrl || null }
+        ),
+        generateCompositeGarment(
+          backGarmentImage,
+          BACK_PRINTABLE_BOUNDS,
+          backElements.filter((el) => el.visible),
+          activeColor?.proxyBack,
+          { view: "back", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.backCollarMaskUrl || overlayAssets?.backMockupUrl || null }
+        ),
+        leftGarmentImage
+          ? generateCompositeGarment(
+              leftGarmentImage,
+              LEFT_PRINTABLE_BOUNDS,
+              leftElements.filter((el) => el.visible),
+              activeColor?.proxyLeft,
+              { view: "left", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.leftSleeveMaskUrl || null }
+            )
+          : Promise.resolve(null),
+        rightGarmentImage
+          ? generateCompositeGarment(
+              rightGarmentImage,
+              RIGHT_PRINTABLE_BOUNDS,
+              rightElements.filter((el) => el.visible),
+              activeColor?.proxyRight,
+              { view: "right", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.rightSleeveMaskUrl || null }
+            )
+          : Promise.resolve(null),
+      ]);
 
       const frontLogoItem = frontElements.find((el) => el.type === "logo");
       const backLogoItem = backElements.find((el) => el.type === "logo");
+      const leftLogoItem = leftElements.find((el) => el.type === "logo");
+      const rightLogoItem = rightElements.find((el) => el.type === "logo");
 
       const result: CustomDesignResult = {
+        draftUuid: initialCustomization?.draftUuid,
         productId: product.id,
         productSlug: product.slug,
         productName: product.name,
@@ -1293,19 +2217,57 @@ export function DesignStudioModal({
         colorHex: activeColor.hex,
         garmentImageFront: frontGarmentImage,
         garmentImageBack: backGarmentImage,
+        garmentImageLeft: leftGarmentImage || undefined,
+        garmentImageRight: rightGarmentImage || undefined,
         frontPreviewUrl: frontComposite,
         backPreviewUrl: backComposite,
+        leftPreviewUrl: leftComposite,
+        rightPreviewUrl: rightComposite,
         frontLogoUrl: frontLogoItem?.imageUrl || null,
         backLogoUrl: backLogoItem?.imageUrl || null,
+        leftLogoUrl: leftLogoItem?.imageUrl || null,
+        rightLogoUrl: rightLogoItem?.imageUrl || null,
+        originalLogoUrl:
+          rawUploadedLogo ||
+          frontLogoItem?.rawUploadedUrl ||
+          backLogoItem?.rawUploadedUrl ||
+          leftLogoItem?.rawUploadedUrl ||
+          rightLogoItem?.rawUploadedUrl ||
+          null,
+        originalLogoName: uploadedLogoName || frontLogoItem?.name || undefined,
+        bgRemovedLogoUrl: bgRemovedLogo || frontLogoItem?.bgRemovedUrl || null,
+        logoColorHex: selectedLogoColor ?? frontLogoItem?.logoColorHex ?? null,
+        selectedColorId:
+          selectedLogoColorObj?.id ?? initialCustomization?.selectedColorId ?? null,
+        logoAssetId,
+        logoAssetSecret,
+        croppedLogoUrl: croppedLogoUrl || frontLogoItem?.imageUrl || null,
+        cropArea: cropBox,
+        cropDimensions,
+        autoRemoveBg: autoRemoveBgInCrop,
         companyName: companyNameInput || frontElements.find((el) => el.type === "text")?.text || "",
+        customText: additionalTextInput || "",
+        activeSide,
         frontPositionPreset: frontPreset,
         backPositionPreset: backPreset,
         printType: printType,
         frontElements,
         backElements,
+        leftElements,
+        rightElements,
+        customization: {
+          views: {
+            front: { layers: frontElements },
+            back: { layers: backElements },
+            left: { layers: leftElements },
+            right: { layers: rightElements },
+          },
+        },
+        tipping: tippingConfig,
+        tippingGeometry: tippingGeometry || null,
       };
 
-      onSaveCustomization(result);
+      await Promise.resolve(onSaveCustomization(result));
       onClose();
     } catch {
       onClose();
@@ -1362,29 +2324,38 @@ export function DesignStudioModal({
       {currentStep === "upload" && (
         <div className="relative flex flex-col w-full max-w-xl max-h-[88vh] rounded-3xl bg-white shadow-2xl overflow-hidden border border-rose-100 animate-in zoom-in-95 duration-200">
           {/* Header */}
-          <div className="flex items-center justify-between border-b border-rose-100 px-6 py-3.5 bg-[#FFF9FA]">
+          <div className="flex items-center justify-between border-b border-rose-100 px-5 sm:px-6 py-3.5 bg-[#FFF9FA]">
             <div className="flex items-center gap-3">
-              <Image src="/logo.webp" alt="TeesZone" width={115} height={30} className="h-6 w-auto object-contain" />
+              <Image
+                src={assetUrl("/logo.webp")}
+                alt="TeesZone"
+                width={168}
+                height={33}
+                className="h-6 sm:h-7 w-auto object-contain"
+                priority
+              />
               <span className="hidden sm:inline-block h-4 w-px bg-rose-200" />
-              <span className="hidden sm:inline-block text-xs font-bold text-[#80011F] tracking-wide uppercase">
+              <span className="hidden sm:inline-block text-xs font-medium text-[#80011F] tracking-wide uppercase">
                 Custom Apparel Studio
               </span>
             </div>
             <button
               onClick={onClose}
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-gray-500 hover:text-black hover:bg-rose-50 border border-rose-100 transition-colors cursor-pointer"
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-gray-500 hover:text-black hover:bg-rose-50 border border-rose-100 transition-colors cursor-pointer shrink-0"
             >
               <X size={16} />
             </button>
           </div>
 
           {/* Single Column Body - Clean, balanced, fits within screen height */}
-          <div className="p-6 sm:p-7 space-y-4 overflow-y-auto">
-            {/* Title in exactly 2 lines with regular/semibold weight */}
+          <div className="p-5 sm:p-7 space-y-4 overflow-y-auto">
             <div>
-              <h2 className="text-xl sm:text-2xl font-semibold text-[#231F20] tracking-tight leading-snug">
+              <h2 className="text-xl sm:text-2xl font-medium text-[#231F20] tracking-tight leading-snug">
                 Design Your Custom {product.name.toLowerCase().includes("polo") ? "Polo T-Shirt" : "T-Shirt"}
               </h2>
+              <p className="mt-1.5 text-xs sm:text-sm font-normal text-[#80011F] leading-relaxed break-words">
+                {product.name}
+              </p>
               <p className="mt-1 text-xs sm:text-sm font-normal text-gray-500">
                 Upload your logo, add text and customize it your way.
               </p>
@@ -1405,15 +2376,15 @@ export function DesignStudioModal({
                 }`}
             >
               <div className="flex h-12 w-12 items-center justify-center rounded-full bg-rose-100 text-[#80011F] shadow-xs">
-                <CloudUpload size={24} className="stroke-[2.2]" />
+                <CloudUpload size={24} className="stroke-[2]" />
               </div>
               <div>
-                <h4 className="text-sm font-bold text-gray-900">Upload Your Logo</h4>
-                <p className="mt-0.5 text-xs text-gray-500 font-medium">PNG, JPG, JPEG, SVG (Max 10 MB)</p>
+                <h4 className="text-sm font-medium text-gray-900">Upload Your Logo</h4>
+                <p className="mt-0.5 text-xs text-gray-500 font-normal">PNG, JPG, JPEG, SVG (Max 10 MB)</p>
               </div>
               <button
                 type="button"
-                className="mt-0.5 rounded-xl bg-white border border-rose-200 px-4 py-1.5 text-xs font-bold text-[#80011F] shadow-xs hover:bg-rose-50"
+                className="mt-0.5 rounded-xl bg-white border border-rose-200 px-4 py-1.5 text-xs font-medium text-[#80011F] shadow-xs hover:bg-rose-50"
               >
                 Browse Files
               </button>
@@ -1421,25 +2392,25 @@ export function DesignStudioModal({
 
             {/* Company / Brand Name Input */}
             <div className="space-y-1">
-              <label className="text-xs font-bold text-gray-700">Company / Brand Name (Optional)</label>
+              <label className="text-xs font-medium text-gray-700">Company / Brand Name (Optional)</label>
               <input
                 type="text"
                 value={companyNameInput}
                 onChange={(e) => setCompanyNameInput(e.target.value)}
                 placeholder="e.g. Acme Corporation"
-                className="w-full rounded-xl border border-gray-200 px-3.5 py-2 text-xs sm:text-sm text-gray-900 placeholder:text-gray-400 focus:border-[#80011F] focus:outline-hidden"
+                className="w-full rounded-xl border border-gray-200 px-3.5 py-2 text-xs sm:text-sm font-normal text-gray-900 placeholder:text-gray-400 focus:border-[#80011F] focus:outline-hidden"
               />
             </div>
 
             {/* Add Slogan / Text Option */}
             <div className="space-y-1">
-              <label className="text-xs font-bold text-gray-700">Add Text / Slogan (Optional)</label>
+              <label className="text-xs font-medium text-gray-700">Add Text / Slogan (Optional)</label>
               <input
                 type="text"
                 value={additionalTextInput}
                 onChange={(e) => setAdditionalTextInput(e.target.value)}
                 placeholder="e.g. Team Leadership 2026"
-                className="w-full rounded-xl border border-gray-200 px-3.5 py-2 text-xs sm:text-sm text-gray-900 placeholder:text-gray-400 focus:border-[#80011F] focus:outline-hidden"
+                className="w-full rounded-xl border border-gray-200 px-3.5 py-2 text-xs sm:text-sm font-normal text-gray-900 placeholder:text-gray-400 focus:border-[#80011F] focus:outline-hidden"
               />
             </div>
 
@@ -1449,15 +2420,19 @@ export function DesignStudioModal({
               onClick={() => {
                 if (rawUploadedLogo) {
                   setCurrentStep("crop");
+                  if (autoRemoveBgInCrop && (!bgRemovedLogo || bgRemovedSourceRef !== rawUploadedLogo)) {
+                    void triggerAiBackgroundRemoval(rawUploadedLogo, uploadedLogoName);
+                  }
                 } else if (companyNameInput.trim() || additionalTextInput.trim()) {
                   // Directly initialize studio with text
-                  handleAddNewText(companyNameInput.trim() || additionalTextInput.trim());
+                  if (companyNameInput.trim()) handleAddNewText(companyNameInput.trim());
+                  if (additionalTextInput.trim()) handleAddNewText(additionalTextInput.trim());
                   setCurrentStep("studio");
                 } else {
                   fileInputRef.current?.click();
                 }
               }}
-              className="w-full flex items-center justify-center gap-2 rounded-2xl bg-[#80011F] hover:bg-[#680119] py-3 text-sm sm:text-base font-bold text-white shadow-md hover:shadow-lg transition-all cursor-pointer mt-2"
+              className="w-full flex items-center justify-center gap-2 rounded-2xl bg-[#80011F] hover:bg-[#680119] py-3 text-sm sm:text-base font-medium text-white shadow-md hover:shadow-lg transition-all cursor-pointer mt-2"
             >
               <span>Create My Design</span>
               <ArrowRight size={17} />
@@ -1472,28 +2447,40 @@ export function DesignStudioModal({
       {currentStep === "crop" && (
         <div className="relative flex flex-col w-full max-w-4xl max-h-[96vh] rounded-3xl bg-white shadow-2xl overflow-hidden border border-rose-100 animate-in zoom-in-95 duration-200">
           {/* Header */}
-          <div className="flex items-center justify-between border-b border-rose-100 px-6 py-4 bg-[#FFF9FA]">
+          <div className="flex items-center justify-between border-b border-rose-100 px-5 sm:px-6 py-4 bg-[#FFF9FA]">
             <div className="flex items-center gap-3">
-              <Image src="/logo.webp" alt="TeesZone" width={115} height={30} className="h-6 w-auto object-contain" />
+              <Image
+                src={assetUrl("/logo.webp")}
+                alt="TeesZone"
+                width={168}
+                height={33}
+                className="h-6 sm:h-7 w-auto object-contain"
+                priority
+              />
               <span className="hidden sm:inline-block h-4 w-px bg-rose-200" />
-              <span className="text-xs font-bold text-[#80011F] tracking-wide uppercase">Crop Your Logo</span>
+              <span className="text-xs font-medium text-[#80011F] tracking-wide uppercase">Crop Your Logo</span>
             </div>
             <button
               onClick={() => setCurrentStep("upload")}
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-gray-500 hover:text-black border border-rose-100 cursor-pointer"
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-gray-500 hover:text-black border border-rose-100 cursor-pointer shrink-0"
             >
               <X size={18} />
             </button>
           </div>
 
           {/* Subheader */}
-          <div className="px-6 sm:px-8 pt-5 pb-3">
-            <h2 className="text-xl sm:text-2xl font-extrabold text-gray-900">Crop Your Logo</h2>
-            <p className="text-xs text-gray-500">Drag the corners or edges to crop your logo as needed.</p>
+          <div className="px-5 sm:px-8 pt-4 sm:pt-5 pb-3">
+            <h2 className="text-xl sm:text-2xl font-medium text-gray-900 leading-snug">Crop Your Logo</h2>
+            <p className="mt-1 text-xs sm:text-sm font-normal text-[#80011F] leading-relaxed break-words">
+              {product.name}
+            </p>
+            <p className="mt-0.5 text-xs font-normal text-gray-500">
+              Drag the corners or edges to crop your logo as needed.
+            </p>
           </div>
 
           {/* Body */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 px-6 sm:px-8 py-2 overflow-y-auto">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 px-5 sm:px-8 py-2 overflow-y-auto">
             {/* Left 3 Info Badges (Desktop) */}
             <div className="hidden md:flex flex-col gap-3 justify-center">
               <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-rose-50/60 border border-rose-100">
@@ -1501,8 +2488,8 @@ export function DesignStudioModal({
                   <Scan size={16} />
                 </span>
                 <div>
-                  <h4 className="text-xs font-bold text-gray-900">Crop &amp; Adjust</h4>
-                  <p className="text-[11px] text-gray-500">Drag corners or edges freely</p>
+                  <h4 className="text-xs font-medium text-gray-900">Crop &amp; Adjust</h4>
+                  <p className="text-[11px] font-normal text-gray-500">Drag corners or edges freely</p>
                 </div>
               </div>
               <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-rose-50/60 border border-rose-100">
@@ -1510,8 +2497,8 @@ export function DesignStudioModal({
                   <ShieldCheck size={16} />
                 </span>
                 <div>
-                  <h4 className="text-xs font-bold text-gray-900">Keep It Clear</h4>
-                  <p className="text-[11px] text-gray-500">High-resolution logo (PNG/JPG)</p>
+                  <h4 className="text-xs font-medium text-gray-900">Keep It Clear</h4>
+                  <p className="text-[11px] font-normal text-gray-500">High-resolution logo (PNG/JPG)</p>
                 </div>
               </div>
               <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-rose-50/60 border border-rose-100">
@@ -1519,21 +2506,29 @@ export function DesignStudioModal({
                   <Sparkles size={16} />
                 </span>
                 <div>
-                  <h4 className="text-xs font-bold text-gray-900">Best Results</h4>
-                  <p className="text-[11px] text-gray-500">Auto background removal enabled</p>
+                  <h4 className="text-xs font-medium text-gray-900">Best Results</h4>
+                  <p className="text-[11px] font-normal text-gray-500">Auto background removal enabled</p>
                 </div>
               </div>
 
               {/* Auto Background Removal Toggle */}
-              <div className="mt-2 flex items-center justify-between p-3.5 rounded-2xl bg-white border border-rose-200/80 shadow-xs">
-                <div>
-                  <p className="text-xs font-bold text-gray-900">Remove Background</p>
-                  <p className="text-[10px] text-gray-500">Converts white into transparency</p>
+              <div className="mt-1 flex items-center justify-between p-3.5 rounded-2xl bg-white border border-rose-200/80 shadow-xs">
+                <div className="pr-2">
+                  <p className="text-xs font-medium text-gray-900">Remove Background</p>
+                  <p className="text-[10px] font-normal text-gray-500">
+                    {isProcessingBg
+                      ? "AI is removing background..."
+                      : "AI removes solid & coloured backgrounds"}
+                  </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setAutoRemoveBgInCrop((prev) => !prev)}
-                  className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${autoRemoveBgInCrop ? "bg-[#80011F]" : "bg-gray-300"
+                  role="switch"
+                  aria-checked={autoRemoveBgInCrop}
+                  aria-label="Remove Background"
+                  disabled={isProcessingBg}
+                  onClick={handleToggleCropBgRemoval}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait ${autoRemoveBgInCrop ? "bg-[#80011F]" : "bg-gray-300"
                     }`}
                 >
                   <span
@@ -1542,12 +2537,135 @@ export function DesignStudioModal({
                   />
                 </button>
               </div>
+
+              {bgRemovalError && (
+                <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-[#80011F]">
+                  <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                  <span className="leading-snug">{bgRemovalError}</span>
+                </div>
+              )}
+
+              {/* Compact Logo Colour Dropdown (12 Predefined Colours in 4x3 Grid) */}
+              <div ref={colorDropdownRef} className="relative">
+                <div className="flex items-center justify-between p-3.5 rounded-2xl bg-white border border-rose-200/80 shadow-xs">
+                  <div>
+                    <p className="text-xs font-medium text-gray-900">Logo Colour</p>
+                    <p className="text-[10px] font-normal text-gray-500">
+                      {selectedLogoColorObj ? selectedLogoColorObj.name : "Original colours"}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-expanded={colorDropdownOpen}
+                    aria-label="Select Logo Colour"
+                    onClick={() => setColorDropdownOpen((prev) => !prev)}
+                    className="flex items-center gap-2 rounded-xl border border-rose-200/90 bg-[#FFF9FA] hover:bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-gray-800 transition-colors cursor-pointer"
+                  >
+                    {selectedLogoColorObj ? (
+                      <span
+                        className="h-4 w-4 rounded-full border border-black/20 shrink-0"
+                        style={{ backgroundColor: selectedLogoColorObj.hex }}
+                      />
+                    ) : (
+                      <span
+                        className="h-4 w-4 rounded-full border border-gray-300 shrink-0"
+                        style={{
+                          background:
+                            "conic-gradient(#B00020, #FF9800, #FFC107, #008000, #00BCD4, #1565C0, #800080, #B00020)",
+                        }}
+                      />
+                    )}
+                    <span className="max-w-[68px] truncate text-[11px]">
+                      {selectedLogoColorObj ? selectedLogoColorObj.name : "Original"}
+                    </span>
+                    <ChevronDown
+                      size={14}
+                      className={`text-gray-500 transition-transform ${colorDropdownOpen ? "rotate-180" : ""}`}
+                    />
+                  </button>
+                </div>
+
+                {colorDropdownOpen && (
+                  <div className="absolute left-0 right-0 bottom-full mb-2 z-40 rounded-2xl border border-rose-200 bg-white p-3 shadow-xl animate-in fade-in zoom-in-95 duration-150">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-[11px] font-medium text-gray-700">
+                        Choose Logo Colour
+                      </span>
+                      {selectedLogoColor && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectLogoColor(null)}
+                          className="text-[10px] font-medium text-[#80011F] hover:underline cursor-pointer"
+                        >
+                          Restore Original
+                        </button>
+                      )}
+                    </div>
+                    {isLoadingColors && logoColors.length === 0 ? (
+                      <div className="flex items-center justify-center gap-2 py-4 text-[11px] text-gray-500">
+                        <Loader2 size={14} className="animate-spin text-[#80011F]" />
+                        <span>Loading colours…</span>
+                      </div>
+                    ) : colorLoadError && logoColors.length === 0 ? (
+                      <div className="py-3 text-center space-y-2">
+                        <p className="text-[11px] text-[#80011F]">{colorLoadError}</p>
+                        <button
+                          type="button"
+                          onClick={() => void loadLogoColors()}
+                          className="text-[11px] font-medium text-[#80011F] underline cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : logoColors.length === 0 ? (
+                      <p className="py-3 text-center text-[11px] text-gray-500">
+                        No active logo colours configured.
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-4 gap-2 place-items-center py-1 max-h-44 overflow-y-auto">
+                        {logoColors.map((c) => {
+                          const isSelected =
+                            selectedLogoColor?.toUpperCase() === c.hex.toUpperCase();
+                          return (
+                            <button
+                              key={c.id ?? c.hex}
+                              type="button"
+                              title={`${c.name} (${c.hex})`}
+                              aria-label={`${c.name} (${c.hex})`}
+                              onClick={() => handleSelectLogoColor(c.hex)}
+                              className={`relative flex h-7 w-7 items-center justify-center rounded-full border transition-transform hover:scale-110 cursor-pointer ${
+                                isSelected
+                                  ? "border-[#80011F] ring-2 ring-[#80011F] ring-offset-2 scale-105"
+                                  : c.hex === "#FFFFFF"
+                                    ? "border-gray-300"
+                                    : "border-black/15"
+                              }`}
+                              style={{ backgroundColor: c.hex }}
+                            >
+                              {isSelected && (
+                                <Check
+                                  size={12}
+                                  className={
+                                    ["#FFFFFF", "#FFC107", "#00BCD4"].includes(c.hex)
+                                      ? "text-gray-900"
+                                      : "text-white"
+                                  }
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Center: Interactive Crop Workspace with Checkerboard Background */}
-            <div className="col-span-1 md:col-span-2 flex flex-col items-center justify-center">
+            <div className="col-span-1 md:col-span-2 flex flex-col items-center justify-center gap-3">
               <div
-                className="relative w-full h-[280px] sm:h-[350px] rounded-2xl overflow-hidden border border-gray-300 shadow-inner flex items-center justify-center select-none"
+                className="relative w-full h-[260px] sm:h-[350px] rounded-2xl overflow-hidden border border-gray-300 shadow-inner flex items-center justify-center select-none"
                 style={{
                   backgroundImage:
                     "linear-gradient(45deg, #f0f0f0 25%, transparent 25%), linear-gradient(-45deg, #f0f0f0 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #f0f0f0 75%), linear-gradient(-45deg, transparent 75%, #f0f0f0 75%)",
@@ -1555,16 +2673,16 @@ export function DesignStudioModal({
                   backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0px",
                 }}
               >
-                {rawUploadedLogo && (
+                {activeCropPreviewUrl && (
                   <div
                     ref={cropImageRef}
                     className="relative max-h-[85%] max-w-[85%] inline-flex items-center justify-center"
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={rawUploadedLogo}
+                      src={activeCropPreviewUrl}
                       alt="Crop Source"
-                      className="max-h-[240px] sm:max-h-[300px] w-auto object-contain pointer-events-none"
+                      className="max-h-[220px] sm:max-h-[300px] w-auto object-contain pointer-events-none"
                     />
 
                     {/* Draggable Crop Selection Box */}
@@ -1616,16 +2734,170 @@ export function DesignStudioModal({
                     </div>
                   </div>
                 )}
+
+                {/* AI Processing Loading Overlay */}
+                {(isProcessingBg || isRecoloringLogo) && (
+                  <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-white/80 backdrop-blur-[2px] gap-2 px-4 text-center">
+                    <Loader2 size={26} className="animate-spin text-[#80011F]" />
+                    <p className="text-xs font-medium text-gray-900">
+                      {isProcessingBg
+                        ? "Removing background with AI..."
+                        : "Applying logo colour..."}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {/* Mobile Controls Strip (< md) so Remove Background & Logo Colour work on mobile too */}
+              <div className="w-full md:hidden flex flex-col gap-2">
+                <div className="grid grid-cols-2 gap-2">
+                  {/* Mobile Remove Background Toggle */}
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200/80 bg-white px-3 py-2">
+                    <span className="text-[11px] font-medium text-gray-800">Remove BG</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoRemoveBgInCrop}
+                      aria-label="Remove Background"
+                      disabled={isProcessingBg}
+                      onClick={handleToggleCropBgRemoval}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-60 ${
+                        autoRemoveBgInCrop ? "bg-[#80011F]" : "bg-gray-300"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                          autoRemoveBgInCrop ? "translate-x-4.5" : "translate-x-0.5"
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* Mobile Logo Colour Dropdown */}
+                  <div ref={mobileColorDropdownRef} className="relative">
+                    <button
+                      type="button"
+                      aria-expanded={colorDropdownOpen}
+                      aria-label="Select Logo Colour"
+                      onClick={() => setColorDropdownOpen((prev) => !prev)}
+                      className="w-full flex items-center justify-between gap-1.5 rounded-xl border border-rose-200/80 bg-white px-3 py-2 text-[11px] font-medium text-gray-800 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5 truncate">
+                        {selectedLogoColorObj ? (
+                          <span
+                            className="h-3.5 w-3.5 rounded-full border border-black/20 shrink-0"
+                            style={{ backgroundColor: selectedLogoColorObj.hex }}
+                          />
+                        ) : (
+                          <span
+                            className="h-3.5 w-3.5 rounded-full border border-gray-300 shrink-0"
+                            style={{
+                              background:
+                                "conic-gradient(#B00020, #FF9800, #FFC107, #008000, #00BCD4, #1565C0, #800080, #B00020)",
+                            }}
+                          />
+                        )}
+                        <span className="truncate">
+                          {selectedLogoColorObj ? selectedLogoColorObj.name : "Colour"}
+                        </span>
+                      </span>
+                      <ChevronDown
+                        size={13}
+                        className={`text-gray-500 shrink-0 transition-transform ${
+                          colorDropdownOpen ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+
+                    {colorDropdownOpen && (
+                      <div className="absolute right-0 bottom-full mb-2 w-56 z-40 rounded-2xl border border-rose-200 bg-white p-3 shadow-xl">
+                        <div className="flex items-center justify-between mb-2">
+                          <span className="text-[11px] font-medium text-gray-700">
+                            Logo Colour
+                          </span>
+                          {selectedLogoColor && (
+                            <button
+                              type="button"
+                              onClick={() => handleSelectLogoColor(null)}
+                              className="text-[10px] font-medium text-[#80011F] hover:underline cursor-pointer"
+                            >
+                              Original
+                            </button>
+                          )}
+                        </div>
+                        {isLoadingColors && logoColors.length === 0 ? (
+                          <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-gray-500">
+                            <Loader2 size={14} className="animate-spin text-[#80011F]" />
+                            <span>Loading…</span>
+                          </div>
+                        ) : colorLoadError && logoColors.length === 0 ? (
+                          <div className="py-2 text-center space-y-1.5">
+                            <p className="text-[11px] text-[#80011F]">{colorLoadError}</p>
+                            <button
+                              type="button"
+                              onClick={() => void loadLogoColors()}
+                              className="text-[11px] font-medium text-[#80011F] underline cursor-pointer"
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        ) : logoColors.length === 0 ? (
+                          <p className="py-2 text-center text-[11px] text-gray-500">
+                            No active colours configured.
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-4 gap-2 place-items-center py-1 max-h-44 overflow-y-auto">
+                            {logoColors.map((c) => {
+                              const isSelected =
+                                selectedLogoColor?.toUpperCase() === c.hex.toUpperCase();
+                              return (
+                                <button
+                                  key={c.id ?? c.hex}
+                                  type="button"
+                                  title={`${c.name} (${c.hex})`}
+                                  aria-label={`${c.name} (${c.hex})`}
+                                  onClick={() => handleSelectLogoColor(c.hex)}
+                                  className={`relative flex h-7 w-7 items-center justify-center rounded-full border transition-transform cursor-pointer ${
+                                    isSelected
+                                      ? "border-[#80011F] ring-2 ring-[#80011F] ring-offset-2"
+                                      : c.hex === "#FFFFFF"
+                                        ? "border-gray-300"
+                                        : "border-black/15"
+                                  }`}
+                                  style={{ backgroundColor: c.hex }}
+                                >
+                                  {isSelected && (
+                                    <Check
+                                      size={12}
+                                      className={
+                                        ["#FFFFFF", "#FFC107", "#00BCD4"].includes(c.hex)
+                                          ? "text-gray-900"
+                                          : "text-white"
+                                      }
+                                    />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {bgRemovalError && (
+                  <p className="text-[11px] text-[#80011F] px-1">{bgRemovalError}</p>
+                )}
               </div>
             </div>
           </div>
 
           {/* Footer Controls: [ Replace Logo ] & [ Crop & Use -> ] */}
-          <div className="flex items-center justify-between border-t border-rose-100 px-6 sm:px-8 py-4 bg-[#FFF9FA]">
+          <div className="flex items-center justify-between border-t border-rose-100 px-5 sm:px-8 py-4 bg-[#FFF9FA]">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-2 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 px-5 py-2.5 text-xs sm:text-sm font-bold text-gray-700 shadow-xs cursor-pointer"
+              className="flex items-center gap-2 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 px-5 py-2.5 text-xs sm:text-sm font-medium text-gray-700 shadow-xs cursor-pointer"
             >
               <Upload size={15} />
               <span>Replace Logo</span>
@@ -1633,10 +2905,11 @@ export function DesignStudioModal({
 
             <button
               type="button"
+              disabled={isProcessingBg || isRecoloringLogo}
               onClick={handleConfirmCropAndUse}
-              className="flex items-center gap-2 rounded-xl bg-[#80011F] hover:bg-[#680119] px-6 py-2.5 text-xs sm:text-sm font-bold text-white shadow-md hover:shadow-lg transition-all cursor-pointer"
+              className="flex items-center gap-2 rounded-xl bg-[#80011F] hover:bg-[#680119] disabled:opacity-60 disabled:cursor-not-allowed px-6 py-2.5 text-xs sm:text-sm font-medium text-white shadow-md hover:shadow-lg transition-all cursor-pointer"
             >
-              <span>Crop &amp; Use</span>
+              <span>{isProcessingBg ? "Processing..." : "Crop & Use"}</span>
               <ArrowRight size={16} />
             </button>
           </div>
@@ -1647,24 +2920,31 @@ export function DesignStudioModal({
       {/* STEP 3: TEESZONE BRANDED LOADING ANIMATION               */}
       {/* ======================================================== */}
       {currentStep === "loading" && (
-        <div className="relative flex flex-col items-center justify-center w-full max-w-md rounded-3xl bg-white p-8 shadow-2xl text-center border border-rose-100 animate-in zoom-in-95 duration-200">
+        <div className="relative flex flex-col items-center justify-center w-full max-w-md sm:max-w-lg rounded-3xl bg-white p-6 sm:p-8 shadow-2xl text-center border border-rose-100 animate-in zoom-in-95 duration-200">
           {/* Authentic Logo */}
           <div className="mb-6">
-            <Image src="/logo.webp" alt="TeesZone" width={140} height={36} className="h-7 w-auto object-contain mx-auto" />
+            <Image
+              src={assetUrl("/logo.webp")}
+              alt="TeesZone"
+              width={168}
+              height={33}
+              className="h-7 w-auto object-contain mx-auto"
+              priority
+            />
           </div>
 
           {/* Subtle Burgundy Circular Spinner */}
           <div className="relative flex items-center justify-center my-4">
             <div className="h-20 w-20 rounded-full border-4 border-rose-100 border-t-[#80011F] animate-spin" />
             <div className="absolute flex h-12 w-12 items-center justify-center rounded-full bg-rose-50 text-[#80011F]">
-              <Sparkles size={22} className="stroke-[2.2] animate-pulse" />
+              <Sparkles size={22} className="stroke-[2] animate-pulse" />
             </div>
           </div>
 
-          <h3 className="mt-4 text-lg font-extrabold text-gray-900">
-            Designing your {product.name.replace(/240|T-Shirt|Polo/g, "").trim() || "polo"} t-shirt...
+          <h3 className="mt-4 text-base sm:text-lg font-medium leading-relaxed text-gray-900 break-words">
+            Designing your {product.name}
           </h3>
-          <p className="mt-1 text-xs text-gray-500 font-medium">
+          <p className="mt-1.5 text-xs font-normal text-gray-500">
             Placing your logo on the product and preparing preview.
           </p>
         </div>
@@ -1678,9 +2958,9 @@ export function DesignStudioModal({
           {/* ======================================================== */}
           {/* TOP TOOLBAR                                              */}
           {/* ======================================================== */}
-          <div className="flex items-center justify-between border-b border-rose-100 px-4 sm:px-6 py-2.5 bg-[#FFF9FA] shrink-0">
-            {/* Left: Back & Product Info */}
-            <div className="flex items-center gap-3">
+          <div className="flex items-center justify-between gap-2 border-b border-rose-100 px-3 sm:px-6 py-2.5 bg-[#FFF9FA] shrink-0">
+            {/* Left: Back Navigation & TeesZone Logo */}
+            <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
               <button
                 type="button"
                 onClick={() => {
@@ -1690,20 +2970,31 @@ export function DesignStudioModal({
                     onClose();
                   }
                 }}
-                className="flex items-center gap-1.5 text-xs font-bold text-gray-600 hover:text-[#80011F] cursor-pointer"
+                className="flex items-center gap-1.5 text-xs font-medium text-gray-600 hover:text-[#80011F] cursor-pointer shrink-0"
               >
                 <ArrowLeft size={16} />
                 <span className="hidden sm:inline">Back</span>
               </button>
-              <span className="hidden sm:inline-block h-4 w-px bg-rose-200" />
-              <Image src={assetUrl("/logo.webp")} alt="TeesZone" width={95} height={24} className="h-5 w-auto object-contain" />
-              <span className="hidden md:inline-block text-xs font-bold text-gray-800 truncate max-w-[180px]">
+              <span className="hidden sm:inline-block h-4 w-px bg-rose-200 shrink-0" />
+              <Image
+                src={assetUrl("/logo.webp")}
+                alt="TeesZone"
+                width={168}
+                height={33}
+                className="h-5 sm:h-6 w-auto object-contain shrink-0"
+                priority
+              />
+            </div>
+
+            {/* Center: Full Product Name Horizontally Centered */}
+            <div className="flex-1 min-w-0 px-2 sm:px-4 text-center">
+              <span className="hidden md:block text-xs lg:text-[13px] font-medium text-gray-800 leading-snug break-words mx-auto max-w-xl">
                 {product.name}
               </span>
             </div>
 
-            {/* Center Controls: Undo, Redo, Front/Back, Zoom */}
-            <div className="flex items-center gap-2 sm:gap-3">
+            {/* Right: Undo/Redo, Transparent Icon-Only Download, Live Price & Done */}
+            <div className="flex items-center gap-2 sm:gap-3 shrink-0">
               <div className="hidden sm:flex items-center gap-1 bg-white border border-rose-200/80 rounded-xl p-1 shadow-xs">
                 <button
                   type="button"
@@ -1723,61 +3014,19 @@ export function DesignStudioModal({
                 </button>
               </div>
 
-              {/* Front / Back Switcher Pill (Desktop only in top bar; mobile uses canvas floating pill) */}
-              <div className="hidden md:flex items-center rounded-xl bg-white border border-rose-200/80 p-0.5 shadow-xs">
-                <button
-                  type="button"
-                  onClick={() => handleSwitchSide("front")}
-                  className={`rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${activeSide === "front" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-600 hover:text-black"
-                    }`}
-                >
-                  Front
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchSide("back")}
-                  className={`rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${activeSide === "back" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-600 hover:text-black"
-                    }`}
-                >
-                  Back
-                </button>
-              </div>
-
-              {/* Canvas Zoom Slider */}
-              <div className="hidden lg:flex items-center gap-1.5 bg-white border border-rose-200/80 rounded-xl px-2.5 py-1 text-xs font-bold text-gray-700 shadow-xs">
-                <button
-                  type="button"
-                  onClick={() => setCanvasZoom((z) => Math.max(70, z - 10))}
-                  className="text-gray-500 hover:text-black"
-                >
-                  <Minus size={13} />
-                </button>
-                <span className="w-9 text-center">{canvasZoom}%</span>
-                <button
-                  type="button"
-                  onClick={() => setCanvasZoom((z) => Math.min(130, z + 10))}
-                  className="text-gray-500 hover:text-black"
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
-            </div>
-
-            {/* Right: Live Price, Download Mockup & Done Button */}
-            <div className="flex items-center gap-2 sm:gap-3">
               <button
                 type="button"
                 onClick={handleStudioDownloadMockup}
                 disabled={isDownloadingMockup}
-                className="flex items-center gap-1.5 rounded-xl border border-rose-200/90 bg-white hover:bg-rose-50 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs font-bold text-gray-700 shadow-xs transition-all cursor-pointer disabled:opacity-50"
                 title="Download Mockup"
+                aria-label="Download Mockup"
+                className="p-1.5 text-gray-700 hover:text-[#80011F] transition-colors cursor-pointer disabled:opacity-50"
               >
                 {isDownloadingMockup ? (
-                  <Loader2 size={14} className="animate-spin text-[#80011F]" />
+                  <Loader2 size={18} className="animate-spin text-[#80011F]" />
                 ) : (
-                  <Download size={14} className="text-[#80011F]" />
+                  <Download size={18} />
                 )}
-                <span className="hidden sm:inline">Download Mockup</span>
               </button>
 
               <div className="hidden sm:flex flex-col text-right">
@@ -1874,11 +3123,15 @@ export function DesignStudioModal({
                         Quick Design
                       </span>
                       <span className="text-[10px] font-bold text-[#80011F] bg-rose-100 px-2 py-0.5 rounded-full">
-                        {activeSide.toUpperCase()}
+                        {activeSide === "left"
+                          ? "LEFT HAND"
+                          : activeSide === "right"
+                            ? "RIGHT HAND"
+                            : activeSide.toUpperCase()}
                       </span>
                     </div>
 
-                    {/* Front Position Presets */}
+                    {/* Position Presets per Active View */}
                     {activeSide === "front" ? (
                       <div>
                         <label className="text-[11px] font-bold text-gray-600">Front Position</label>
@@ -1898,8 +3151,7 @@ export function DesignStudioModal({
                           ))}
                         </div>
                       </div>
-                    ) : (
-                      /* Back Position Presets */
+                    ) : activeSide === "back" ? (
                       <div>
                         <label className="text-[11px] font-bold text-gray-600">Back Position</label>
                         <div className="grid grid-cols-2 gap-1.5 mt-1.5">
@@ -1912,6 +3164,28 @@ export function DesignStudioModal({
                                 ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
                                 : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
                                 }`}
+                            >
+                              {pos}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="text-[11px] font-bold text-gray-600">
+                          {activeSide === "left" ? "Left Hand Position" : "Right Hand Position"}
+                        </label>
+                        <div className="grid grid-cols-3 gap-1.5 mt-1.5">
+                          {(["Sleeve", "Upper Side", "Side Center"] as const).map((pos) => (
+                            <button
+                              key={pos}
+                              type="button"
+                              onClick={() => applySidePreset(pos)}
+                              className={`rounded-xl border py-2 text-[11px] font-bold transition-all cursor-pointer ${
+                                sidePreset === pos
+                                  ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
+                                  : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
+                              }`}
                             >
                               {pos}
                             </button>
@@ -1973,6 +3247,14 @@ export function DesignStudioModal({
                         </button>
                       </div>
                     </div>
+
+                    {/* Tipping Customization Section (Desktop) */}
+                    <TippingControlsPanel
+                      tippingConfig={tippingConfig}
+                      onChange={setTippingConfig}
+                      publicMeta={publicTippingMeta}
+                      activeSide={activeSide}
+                    />
                   </div>
                 </>
               )}
@@ -2207,33 +3489,115 @@ export function DesignStudioModal({
             </div>
 
             {/* ---------------------------------------------------- */}
-            {/* CENTER PANEL: Large Interactive 3D Garment Canvas   */}
+            {/* CENTER PANEL: Perfectly Centered Uncropped 4-View Canvas */}
             {/* ---------------------------------------------------- */}
-            <div className="flex-1 flex flex-col items-center justify-center p-1 sm:p-2.5 md:p-3.5 bg-gradient-to-b from-[#FAF5F6] to-[#F5ECEE] relative overflow-hidden select-none min-h-0">
-              {/* Garment Preview Container scaled with zoom, occupying 65-75% of central workspace */}
+            <div className="flex-1 flex flex-col items-center justify-center p-2 pb-14 sm:p-4 sm:pb-16 bg-gradient-to-b from-[#FAF5F6] to-[#F5ECEE] relative overflow-hidden select-none min-h-0">
+              {/* Compact Zoom Controls at Top-Right Corner of Preview Section */}
+              <div className="absolute top-3 right-3 z-20 flex items-center gap-1 bg-white/95 border border-rose-200/80 rounded-xl px-2 py-1 text-xs font-medium text-gray-700 shadow-xs backdrop-blur-xs">
+                <button
+                  type="button"
+                  onClick={() => setCanvasZoom((z) => Math.max(70, z - 10))}
+                  title="Zoom Out"
+                  aria-label="Zoom Out"
+                  className="p-0.5 text-gray-500 hover:text-[#80011F] cursor-pointer"
+                >
+                  <Minus size={13} />
+                </button>
+                <span className="w-9 text-center font-mono text-[11px]">{canvasZoom}%</span>
+                <button
+                  type="button"
+                  onClick={() => setCanvasZoom((z) => Math.min(130, z + 10))}
+                  title="Zoom In"
+                  aria-label="Zoom In"
+                  className="p-0.5 text-gray-500 hover:text-[#80011F] cursor-pointer"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              {/* Container-query square viewport wrapper: fits 100% of available width & height uniformly without clipping */}
               <div
-                style={{
-                  transform: `scale(${canvasZoom / 100})`,
-                  transformOrigin: "center center",
-                  transition: "transform 150ms ease-out",
-                }}
-                className="relative flex items-center justify-center w-full aspect-[1024/935] max-w-[96%] max-h-[86%] sm:max-w-[620px] sm:max-h-[82vh] md:max-w-[720px] md:max-h-[84vh] lg:max-w-[820px] lg:max-h-[86vh] xl:max-w-[920px] xl:max-h-[88vh] 2xl:max-w-[1040px] 2xl:max-h-[90vh] transition-all"
+                style={{ containerType: "size" }}
+                className="relative flex-1 w-full h-full flex items-center justify-center min-h-0"
               >
-                {/* Garment Base Image */}
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={currentGarmentImage}
-                  alt={`${product.name} ${activeSide}`}
-                  onLoad={(e) => {
-                    const img = e.currentTarget;
-                    if (img.naturalWidth > 0 && img.naturalHeight > 0 && img.naturalWidth / img.naturalHeight > 1.3) {
-                      img.style.transform = "scale(1.33)";
-                    } else {
-                      img.style.transform = "";
-                    }
+                <div
+                  style={{
+                    width: "min(100cqw, 100cqh)",
+                    height: "min(100cqw, 100cqh)",
+                    transform: `scale(${canvasZoom / 100})`,
+                    transformOrigin: "center center",
+                    transition: "transform 150ms ease-out",
                   }}
-                  className="w-full h-full object-contain filter drop-shadow-xl pointer-events-none select-none"
-                />
+                  className="relative flex items-center justify-center shrink-0"
+                >
+                  {/* Garment Base Image + Realistic Garment-Contoured Tipping SVG Overlay */}
+                  <div className="relative h-full w-full flex items-center justify-center pointer-events-none select-none p-1">
+                    {currentGarmentImage ? (
+                      /* eslint-disable-next-line @next/next/no-img-element */
+                      <img
+                        src={garmentFallbackSrc || currentGarmentImage}
+                        alt={`${product.name} ${activeSide}`}
+                        onLoad={(e) => {
+                          setGarmentImgStatus("ready");
+                          const img = e.currentTarget;
+                          if (img.naturalWidth > 0 && img.naturalHeight > 0 && img.naturalWidth / img.naturalHeight > 1.35) {
+                            img.style.transform = "scale(1.25)";
+                          } else {
+                            img.style.transform = "";
+                          }
+                        }}
+                        onError={() => {
+                          if (currentGarmentProxyFallback && garmentFallbackSrc !== currentGarmentProxyFallback) {
+                            setGarmentFallbackSrc(currentGarmentProxyFallback);
+                          } else {
+                            setGarmentImgStatus("error");
+                          }
+                        }}
+                        className="w-full h-full object-contain filter drop-shadow-xl pointer-events-none select-none"
+                      />
+                    ) : (
+                      <div className="flex flex-col items-center justify-center text-center p-6 rounded-2xl border border-dashed border-rose-200 bg-white/80 text-xs text-gray-500">
+                        <Scan size={28} className="text-rose-300" />
+                        <span className="mt-2 font-medium">Upload product view image in Admin → Products</span>
+                      </div>
+                    )}
+                    <TippingOverlaySvg
+                      view={activeSide}
+                    tipping={tippingConfig}
+                    geometry={tippingGeometry}
+                    garmentMaskUrl={garmentFallbackSrc || currentGarmentImage}
+                  />
+                  {(() => {
+                    const assets = publicTippingMeta?.productConfig?.overlay_assets;
+                    const maskUrl =
+                      activeSide === "front"
+                        ? assets?.frontCollarMaskUrl || assets?.frontMockupUrl
+                        : activeSide === "back"
+                          ? assets?.backCollarMaskUrl || assets?.backMockupUrl
+                          : activeSide === "left"
+                            ? assets?.leftSleeveMaskUrl
+                            : assets?.rightSleeveMaskUrl;
+                    return maskUrl ? (
+                      /* eslint-disable-next-line @next/next/no-img-element */
+                      <img
+                        src={resolveApiMediaUrl(maskUrl)}
+                        alt=""
+                        className="pointer-events-none select-none absolute inset-0 h-full w-full object-contain"
+                      />
+                    ) : null;
+                  })()}
+                </div>
+                {garmentImgStatus === "loading" && (
+                  <div className="pointer-events-none absolute top-3 right-3 z-10 flex items-center gap-1.5 rounded-full bg-white/90 border border-rose-200 px-2.5 py-1 text-[11px] text-gray-700 shadow-xs">
+                    <Loader2 size={12} className="animate-spin text-[#80011F]" />
+                    <span>Loading view…</span>
+                  </div>
+                )}
+                {currentViewMissingSideAsset && (
+                  <div className="pointer-events-none absolute top-3 left-3 z-10 rounded-full bg-amber-50/95 border border-amber-200 px-2.5 py-1 text-[11px] text-amber-800 shadow-xs">
+                    Side image not uploaded for {activeColor.name}; upload in Admin → T-Shirt Colours
+                  </div>
+                )}
 
                 {/* Printable Boundary Area (dashed editing guide) */}
                 <div
@@ -2398,524 +3762,944 @@ export function DesignStudioModal({
                     );
                   })}
                 </div>
+                </div>
               </div>
 
-              {/* Bottom Angle Thumbnails */}
-              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-white/95 border border-rose-200/90 rounded-2xl p-1.5 shadow-lg backdrop-blur-sm z-20">
-                <button
-                  type="button"
-                  onClick={() => handleSwitchSide("front")}
-                  className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${activeSide === "front" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-700 hover:bg-rose-50"
+              {/* Bottom Four-Side View Selector */}
+              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1 bg-white/95 border border-rose-200/90 rounded-2xl p-1 shadow-lg backdrop-blur-sm z-20 max-w-[95%] overflow-x-auto">
+                {(
+                  [
+                    { key: "front", label: "FRONT" },
+                    { key: "back", label: "BACK" },
+                    { key: "left", label: "LEFT HAND" },
+                    { key: "right", label: "RIGHT HAND" },
+                  ] as const
+                ).map((v) => (
+                  <button
+                    key={v.key}
+                    type="button"
+                    onClick={() => handleSwitchSide(v.key)}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-medium tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                      activeSide === v.key
+                        ? "bg-[#80011F] text-white shadow-xs"
+                        : "text-gray-700 hover:bg-rose-50"
                     }`}
-                >
-                  <span>Front</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchSide("back")}
-                  className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${activeSide === "back" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-700 hover:bg-rose-50"
-                    }`}
-                >
-                  <span>Back</span>
-                </button>
+                  >
+                    <span>{v.label}</span>
+                  </button>
+                ))}
               </div>
             </div>
 
             {/* ---------------------------------------------------- */}
-            {/* RIGHT PANEL: Properties & Layers                     */}
+            {/* RIGHT PANEL: 6 Collapsible Property & Layer Accordions */}
             {/* ---------------------------------------------------- */}
-            <div className="hidden md:flex flex-col w-[280px] lg:w-[320px] border-l border-rose-100 bg-[#FFFDFE] p-4 overflow-y-auto space-y-4">
-              {/* If Element Selected: Show Properties */}
-              {selectedElement ? (
-                <div className="space-y-4 animate-in fade-in duration-150">
-                  <div className="flex items-center justify-between border-b border-rose-100 pb-2">
-                    <span className="text-xs font-extrabold text-gray-900 uppercase tracking-wider">
-                      {selectedElement.type === "logo"
-                        ? "Logo Properties"
-                        : selectedElement.type === "image"
-                          ? "Image Properties"
-                          : selectedElement.type === "shape"
-                            ? `${selectedElement.shapeType || "Shape"} Properties`
-                            : selectedElement.isCurved
-                              ? "Curved Text Properties"
-                              : "Text Properties"}
+            <div className="hidden md:flex flex-col w-[290px] lg:w-[330px] border-l border-rose-100 bg-[#FFFDFE] p-3.5 overflow-y-auto space-y-2.5">
+              {/* 1. T-Shirt Colour (Expanded by default) */}
+              <div className="rounded-xl border border-rose-100 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => toggleRightAccordion("color")}
+                  className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-rose-50/40 transition-colors cursor-pointer"
+                >
+                  <span className="text-xs font-semibold text-gray-800 uppercase tracking-wider">
+                    T-Shirt Colour
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="text-[11px] text-[#80011F] truncate max-w-[110px]">
+                      {activeColor.name}
                     </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => handleDuplicateElement(selectedElement.id)}
-                        className="text-gray-500 hover:text-[#80011F] p-1 rounded-md hover:bg-rose-50 cursor-pointer"
-                        title="Duplicate Element"
-                      >
-                        <Copy size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCurrentElements((prev) => prev.filter((el) => el.id !== selectedElement.id));
-                          setSelectedElementId(null);
-                        }}
-                        className="text-red-500 hover:text-red-700 p-1 rounded-md hover:bg-red-50 cursor-pointer"
-                        title="Delete Element"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Text Edit Input (For Text & Curved Text) */}
-                  {selectedElement.type === "text" && (
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-bold text-gray-700">Edit Text</label>
-                      <input
-                        type="text"
-                        value={selectedElement.text || ""}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setCurrentElements((prev) =>
-                            prev.map((el) => (el.id === selectedElement.id ? { ...el, text: val } : el))
-                          );
-                        }}
-                        placeholder="Enter text..."
-                        className="w-full rounded-xl border border-gray-300 px-3 py-2 text-xs text-gray-900 focus:border-[#80011F] focus:outline-hidden"
-                      />
-                    </div>
-                  )}
-
-                  {/* Curved Text Arc Curvature Slider */}
-                  {selectedElement.type === "text" && selectedElement.isCurved && (
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px] font-bold text-gray-700">
-                        <span>Arc Curvature</span>
-                        <span>{selectedElement.curvature ?? 35}</span>
-                      </div>
-                      <input
-                        type="range"
-                        min="-60"
-                        max="60"
-                        value={selectedElement.curvature ?? 35}
-                        onChange={(e) => {
-                          const val = parseInt(e.target.value, 10);
-                          setCurrentElements((prev) =>
-                            prev.map((el) => (el.id === selectedElement.id ? { ...el, curvature: val } : el))
-                          );
-                        }}
-                        className="w-full accent-[#80011F]"
-                      />
-                      <div className="flex justify-between text-[9px] text-gray-400">
-                        <span>Curve Down</span>
-                        <span>Straight</span>
-                        <span>Curve Up</span>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Font Family & Styles (For Text) */}
-                  {selectedElement.type === "text" && (
-                    <>
-                      <div>
-                        <label className="text-[11px] font-bold text-gray-700">Font Family</label>
-                        <select
-                          value={selectedElement.fontFamily || "Poppins"}
-                          onChange={(e) =>
-                            setCurrentElements((prev) =>
-                              prev.map((item) =>
-                                item.id === selectedElement.id ? { ...item, fontFamily: e.target.value } : item
-                              )
-                            )
-                          }
-                          className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-3 py-2 text-xs font-semibold focus:border-[#80011F] focus:outline-hidden"
-                        >
-                          {AVAILABLE_FONTS.map((f) => (
-                            <option key={f.name} value={f.name}>
-                              {f.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      {/* Style: B, I, U, Alignments */}
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="text-[11px] font-bold text-gray-700 block mb-1">Style</label>
-                          <div className="flex gap-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCurrentElements((prev) =>
-                                  prev.map((item) =>
-                                    item.id === selectedElement.id ? { ...item, bold: !item.bold } : item
-                                  )
-                                )
-                              }
-                              className={`flex-1 rounded-lg border py-1 text-xs font-bold ${selectedElement.bold ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
-                                }`}
-                            >
-                              <Bold size={13} className="mx-auto" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCurrentElements((prev) =>
-                                  prev.map((item) =>
-                                    item.id === selectedElement.id ? { ...item, italic: !item.italic } : item
-                                  )
-                                )
-                              }
-                              className={`flex-1 rounded-lg border py-1 text-xs italic ${selectedElement.italic ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
-                                }`}
-                            >
-                              <Italic size={13} className="mx-auto" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCurrentElements((prev) =>
-                                  prev.map((item) =>
-                                    item.id === selectedElement.id ? { ...item, underline: !item.underline } : item
-                                  )
-                                )
-                              }
-                              className={`flex-1 rounded-lg border py-1 text-xs underline ${selectedElement.underline ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
-                                }`}
-                            >
-                              <Underline size={13} className="mx-auto" />
-                            </button>
-                          </div>
-                        </div>
-
-                        <div>
-                          <label className="text-[11px] font-bold text-gray-700 block mb-1">Align</label>
-                          <div className="flex gap-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCurrentElements((prev) =>
-                                  prev.map((item) =>
-                                    item.id === selectedElement.id ? { ...item, align: "left" } : item
-                                  )
-                                )
-                              }
-                              className={`flex-1 rounded-lg border py-1 text-xs ${selectedElement.align === "left" ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
-                                }`}
-                            >
-                              <AlignLeft size={13} className="mx-auto" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCurrentElements((prev) =>
-                                  prev.map((item) =>
-                                    item.id === selectedElement.id ? { ...item, align: "center" } : item
-                                  )
-                                )
-                              }
-                              className={`flex-1 rounded-lg border py-1 text-xs ${(!selectedElement.align || selectedElement.align === "center")
-                                ? "bg-[#80011F] text-white border-[#80011F]"
-                                : "bg-white text-gray-700"
-                                }`}
-                            >
-                              <AlignCenter size={13} className="mx-auto" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCurrentElements((prev) =>
-                                  prev.map((item) =>
-                                    item.id === selectedElement.id ? { ...item, align: "right" } : item
-                                  )
-                                )
-                              }
-                              className={`flex-1 rounded-lg border py-1 text-xs ${selectedElement.align === "right" ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
-                                }`}
-                            >
-                              <AlignRight size={13} className="mx-auto" />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Text Colour Palette */}
-                      <div>
-                        <label className="text-[11px] font-bold text-gray-700">Text Colour</label>
-                        <div className="flex flex-wrap gap-1.5 mt-1.5">
-                          {TEXT_COLOR_PALETTE.map((hex) => (
-                            <button
-                              key={hex}
-                              type="button"
-                              onClick={() =>
-                                setCurrentElements((prev) =>
-                                  prev.map((item) =>
-                                    item.id === selectedElement.id ? { ...item, color: hex } : item
-                                  )
-                                )
-                              }
-                              className={`h-6 w-6 rounded-full border shadow-2xs transition-transform hover:scale-110 cursor-pointer ${selectedElement.color === hex ? "ring-2 ring-[#80011F] scale-110" : ""
-                                }`}
-                              style={{ backgroundColor: hex }}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    </>
-                  )}
-
-                  {/* Shape Colour Palette (For Shapes) */}
-                  {selectedElement.type === "shape" && (
-                    <div>
-                      <label className="text-[11px] font-bold text-gray-700">Shape Colour</label>
-                      <div className="flex flex-wrap gap-1.5 mt-1.5">
-                        {TEXT_COLOR_PALETTE.map((hex) => (
+                    <ChevronDown
+                      size={14}
+                      className={`text-gray-500 transition-transform duration-200 ${rightAccordions.color ? "rotate-180" : ""}`}
+                    />
+                  </span>
+                </button>
+                <div
+                  className={`grid transition-all duration-200 ease-in-out ${
+                    rightAccordions.color ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
+                  }`}
+                >
+                  <div className="overflow-hidden">
+                    <div className="px-3 pb-3 pt-1 border-t border-rose-100/70">
+                      <div className="flex flex-wrap gap-2 pt-1.5">
+                        {availableColors.map((c, i) => (
                           <button
-                            key={hex}
+                            key={`right-col-${c.name}`}
                             type="button"
-                            onClick={() =>
-                              setCurrentElements((prev) =>
-                                prev.map((item) =>
-                                  item.id === selectedElement.id
-                                    ? { ...item, fillColor: hex, strokeColor: hex }
-                                    : item
-                                )
-                              )
-                            }
-                            className={`h-6 w-6 rounded-full border shadow-2xs transition-transform hover:scale-110 cursor-pointer ${(selectedElement.fillColor === hex || selectedElement.strokeColor === hex)
-                              ? "ring-2 ring-[#80011F] scale-110"
-                              : ""
-                              }`}
-                            style={{ backgroundColor: hex }}
-                          />
+                            onClick={() => setSelectedColorIdx(i)}
+                            title={`${c.name} (${c.hex})`}
+                            className={`relative flex h-6.5 w-6.5 items-center justify-center rounded-full border transition-all hover:scale-110 cursor-pointer ${
+                              selectedColorIdx === i
+                                ? "border-[#80011F] ring-2 ring-[#80011F] ring-offset-1 shadow-xs"
+                                : "border-black/15 opacity-85 hover:opacity-100"
+                            }`}
+                            style={{ backgroundColor: c.hex }}
+                          >
+                            {selectedColorIdx === i && (
+                              <Check
+                                size={11}
+                                className={
+                                  ["#FFFFFF", "#F1F2F4", "#FFA700", "#CCCAC9", "#848789", "#3EB489"].includes(
+                                    c.hex.toUpperCase()
+                                  )
+                                    ? "text-black"
+                                    : "text-white"
+                                }
+                              />
+                            )}
+                          </button>
                         ))}
                       </div>
                     </div>
-                  )}
-
-                  {/* Size Slider */}
-                  <div>
-                    <div className="flex justify-between text-[11px] font-bold text-gray-700">
-                      <span>Size / Scale</span>
-                      <span>{selectedElement.width}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min="10"
-                      max="90"
-                      value={selectedElement.width}
-                      onChange={(e) => {
-                        const val = parseInt(e.target.value, 10);
-                        setCurrentElements((prev) =>
-                          prev.map((el) => (el.id === selectedElement.id ? { ...el, width: val } : el))
-                        );
-                      }}
-                      className="w-full accent-[#80011F] mt-1"
-                    />
-                  </div>
-
-                  {/* Rotation Slider */}
-                  <div>
-                    <div className="flex justify-between text-[11px] font-bold text-gray-700">
-                      <span>Rotation</span>
-                      <span>{selectedElement.rotation}°</span>
-                    </div>
-                    <input
-                      type="range"
-                      min="-180"
-                      max="180"
-                      value={selectedElement.rotation}
-                      onChange={(e) => {
-                        const val = parseInt(e.target.value, 10);
-                        setCurrentElements((prev) =>
-                          prev.map((el) => (el.id === selectedElement.id ? { ...el, rotation: val } : el))
-                        );
-                      }}
-                      className="w-full accent-[#80011F] mt-1"
-                    />
-                  </div>
-
-                  {/* Position D-Pad */}
-                  <div>
-                    <label className="text-[11px] font-bold text-gray-700">Position</label>
-                    <div className="mt-2 flex flex-col items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => nudgeSelectedElement("up")}
-                        className="h-7 w-8 rounded-lg bg-gray-100 hover:bg-rose-100 text-gray-700 flex items-center justify-center font-bold cursor-pointer"
-                      >
-                        ▲
-                      </button>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => nudgeSelectedElement("left")}
-                          className="h-7 w-8 rounded-lg bg-gray-100 hover:bg-rose-100 text-gray-700 flex items-center justify-center font-bold cursor-pointer"
-                        >
-                          ◀
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => nudgeSelectedElement("center")}
-                          className="h-7 w-12 rounded-lg bg-rose-50 border border-rose-200 text-[#80011F] text-[10px] font-bold flex items-center justify-center cursor-pointer"
-                        >
-                          Center
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => nudgeSelectedElement("right")}
-                          className="h-7 w-8 rounded-lg bg-gray-100 hover:bg-rose-100 text-gray-700 flex items-center justify-center font-bold cursor-pointer"
-                        >
-                          ▶
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => nudgeSelectedElement("down")}
-                        className="h-7 w-8 rounded-lg bg-gray-100 hover:bg-rose-100 text-gray-700 flex items-center justify-center font-bold cursor-pointer"
-                      >
-                        ▼
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Logo Specific Options: Remove BG & Enhance */}
-                  {selectedElement.type === "logo" && (
-                    <div className="space-y-2.5 pt-2 border-t border-rose-100">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <p className="text-xs font-bold text-gray-900">Remove Background</p>
-                          <p className="text-[10px] text-gray-500">Auto transparent PNG</p>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={isProcessingBg}
-                          onClick={() => handleToggleBgRemoval(selectedElement.id)}
-                          className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors cursor-pointer ${selectedElement.hasRemovedBg ? "bg-[#80011F]" : "bg-gray-300"
-                            }`}
-                        >
-                          <span
-                            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${selectedElement.hasRemovedBg ? "translate-x-5" : "translate-x-1"
-                              }`}
-                          />
-                        </button>
-                      </div>
-
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <p className="text-xs font-bold text-gray-900">Enhance Quality</p>
-                          <p className="text-[10px] text-gray-500">Sharpen contrast</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleToggleEnhance(selectedElement.id)}
-                          className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors cursor-pointer ${selectedElement.isEnhanced ? "bg-[#80011F]" : "bg-gray-300"
-                            }`}
-                        >
-                          <span
-                            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${selectedElement.isEnhanced ? "translate-x-5" : "translate-x-1"
-                              }`}
-                          />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Opacity Slider */}
-                  <div className="pt-2 border-t border-rose-100">
-                    <div className="flex justify-between text-[11px] font-bold text-gray-700">
-                      <span>Opacity</span>
-                      <span>{Math.round(selectedElement.opacity * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min="0.2"
-                      max="1"
-                      step="0.05"
-                      value={selectedElement.opacity}
-                      onChange={(e) => {
-                        const val = parseFloat(e.target.value);
-                        setCurrentElements((prev) =>
-                          prev.map((el) => (el.id === selectedElement.id ? { ...el, opacity: val } : el))
-                        );
-                      }}
-                      className="w-full accent-[#80011F] mt-1"
-                    />
                   </div>
                 </div>
-              ) : (
-                <div className="p-3 text-center text-xs text-gray-500 rounded-xl bg-rose-50/50 border border-rose-100">
-                  Select an element on the T-shirt to edit its size, position, text, and properties.
-                </div>
-              )}
+              </div>
 
-              {/* Layers Stack List */}
-              <div className="pt-3 border-t border-rose-100">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-extrabold text-gray-800 uppercase tracking-wider">
-                    Layers ({currentElements.length})
+              {/* 2. Logo Properties */}
+              <div className="rounded-xl border border-rose-100 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => toggleRightAccordion("logo")}
+                  className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-rose-50/40 transition-colors cursor-pointer"
+                >
+                  <span className="text-xs font-semibold text-gray-800 uppercase tracking-wider">
+                    Logo Properties
                   </span>
-                </div>
-
-                <div className="space-y-1.5">
-                  {currentElements.map((el) => {
-                    const isSelected = el.id === selectedElementId;
-                    return (
-                      <div
-                        key={el.id}
-                        onClick={() => setSelectedElementId(el.id)}
-                        className={`flex items-center justify-between gap-2 p-2 rounded-xl border text-xs cursor-pointer transition-all ${isSelected
-                          ? "bg-rose-50 border-[#80011F] font-bold text-[#80011F]"
-                          : "bg-white border-gray-200 text-gray-700 hover:border-gray-300"
-                          }`}
+                  <span className="flex items-center gap-2">
+                    {selectedElement && (selectedElement.type === "logo" || selectedElement.type === "image") && (
+                      <span className="text-[10px] font-medium text-[#80011F]">
+                        {(() => {
+                          const cm = pctToPhysicalCm(selectedElement.width, selectedElement.height, activeSide);
+                          return `${cm.widthCm.toFixed(1)}×${cm.heightCm.toFixed(1)} cm`;
+                        })()}
+                      </span>
+                    )}
+                    <ChevronDown
+                      size={14}
+                      className={`text-gray-500 transition-transform duration-200 ${rightAccordions.logo ? "rotate-180" : ""}`}
+                    />
+                  </span>
+                </button>
+                <div
+                  className={`grid transition-all duration-200 ease-in-out ${
+                    rightAccordions.logo ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
+                  }`}
+                >
+                  <div className="overflow-hidden">
+                    <div className="px-3 pb-3 pt-2 border-t border-rose-100/70 space-y-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUploadTargetSide(activeSide);
+                          fileInputRef.current?.click();
+                        }}
+                        className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-[#80011F]/40 bg-rose-50/70 hover:bg-rose-100/70 py-1.5 text-xs font-medium text-[#80011F] cursor-pointer"
                       >
-                        <div className="flex items-center gap-2 truncate">
-                          {el.type === "logo" ? (
-                            <Scan size={14} />
-                          ) : el.type === "image" ? (
-                            <Upload size={14} />
-                          ) : (
-                            <Type size={14} />
-                          )}
-                          <span className="truncate">{el.name}</span>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleMoveLayer(el.id, "up");
-                            }}
-                            className="p-1 text-gray-400 hover:text-black"
-                            title="Bring Forward"
-                          >
-                            ▲
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleMoveLayer(el.id, "down");
-                            }}
-                            className="p-1 text-gray-400 hover:text-black"
-                            title="Send Backward"
-                          >
-                            ▼
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
+                        <Upload size={13} />
+                        <span>Add Logo to {activeSide === "left" ? "Left Hand" : activeSide === "right" ? "Right Hand" : activeSide.toUpperCase()}</span>
+                      </button>
+
+                      {selectedElement && (selectedElement.type === "logo" || selectedElement.type === "image") ? (
+                        (() => {
+                          const areaCm = PRINTABLE_PHYSICAL_CM[activeSide] || PRINTABLE_PHYSICAL_CM.front;
+                          const currCm = pctToPhysicalCm(selectedElement.width, selectedElement.height, activeSide);
+                          const locked = selectedElement.aspectLocked !== false;
+                          const ratio =
+                            currCm.heightCm > 0 ? Math.max(0.2, Math.min(5, currCm.widthCm / currCm.heightCm)) : 1;
+
+                          return (
+                            <div className="space-y-3">
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="font-medium text-gray-700 truncate max-w-[160px]">
+                                  {selectedElement.name}
+                                </span>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDuplicateElement(selectedElement.id)}
+                                    className="text-gray-500 hover:text-[#80011F] p-1 rounded hover:bg-rose-50 cursor-pointer"
+                                    title="Duplicate Logo"
+                                  >
+                                    <Copy size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCurrentElements((prev) => prev.filter((el) => el.id !== selectedElement.id));
+                                      setSelectedElementId(null);
+                                    }}
+                                    className="text-red-500 hover:text-red-700 p-1 rounded hover:bg-red-50 cursor-pointer"
+                                    title="Delete Logo"
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Physical Size Measurements in CM */}
+                              <div className="rounded-lg bg-rose-50/60 border border-rose-100 p-2 space-y-2">
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <span className="font-semibold text-gray-700">Size / Scale</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCurrentElements((prev) =>
+                                        prev.map((el) =>
+                                          el.id === selectedElement.id ? { ...el, aspectLocked: !locked } : el
+                                        )
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border border-rose-200 bg-white px-1.5 py-0.5 text-[10px] text-gray-700 cursor-pointer"
+                                    title={locked ? "Aspect ratio locked" : "Independent width & height"}
+                                  >
+                                    {locked ? <Lock size={10} className="text-[#80011F]" /> : <Unlock size={10} />}
+                                    <span>{locked ? "Locked" : "Free"}</span>
+                                  </button>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2 text-[11px]">
+                                  <div className="rounded bg-white border border-gray-200 px-2 py-1">
+                                    <span className="text-[10px] text-gray-500 block">Width</span>
+                                    <span className="font-semibold text-gray-900">{currCm.widthCm.toFixed(1)} cm</span>
+                                  </div>
+                                  <div className="rounded bg-white border border-gray-200 px-2 py-1">
+                                    <span className="text-[10px] text-gray-500 block">Height</span>
+                                    <span className="font-semibold text-gray-900">{currCm.heightCm.toFixed(1)} cm</span>
+                                  </div>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={2}
+                                  max={Number(areaCm.widthCm.toFixed(1))}
+                                  step={0.2}
+                                  value={currCm.widthCm}
+                                  onChange={(e) => {
+                                    const nextWcm = parseFloat(e.target.value);
+                                    const nextHcm = locked ? nextWcm / ratio : currCm.heightCm;
+                                    const pcts = physicalCmToPct(nextWcm, nextHcm, activeSide);
+                                    setCurrentElements((prev) =>
+                                      prev.map((el) =>
+                                        el.id === selectedElement.id
+                                          ? {
+                                              ...el,
+                                              width: pcts.width,
+                                              height: pcts.height,
+                                              widthCm: Number(nextWcm.toFixed(1)),
+                                              heightCm: Number(nextHcm.toFixed(1)),
+                                            }
+                                          : el
+                                      )
+                                    );
+                                  }}
+                                  className="w-full accent-[#80011F]"
+                                />
+                                {!locked && (
+                                  <div>
+                                    <div className="flex justify-between text-[10px] text-gray-600">
+                                      <span>Height (cm)</span>
+                                      <span>{currCm.heightCm.toFixed(1)} cm</span>
+                                    </div>
+                                    <input
+                                      type="range"
+                                      min={2}
+                                      max={Number(areaCm.heightCm.toFixed(1))}
+                                      step={0.2}
+                                      value={currCm.heightCm}
+                                      onChange={(e) => {
+                                        const nextHcm = parseFloat(e.target.value);
+                                        const pcts = physicalCmToPct(currCm.widthCm, nextHcm, activeSide);
+                                        setCurrentElements((prev) =>
+                                          prev.map((el) =>
+                                            el.id === selectedElement.id
+                                              ? {
+                                                  ...el,
+                                                  height: pcts.height,
+                                                  heightCm: Number(nextHcm.toFixed(1)),
+                                                }
+                                              : el
+                                          )
+                                        );
+                                      }}
+                                      className="w-full accent-[#80011F]"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Rotation */}
+                              <div>
+                                <div className="flex justify-between text-[11px] font-medium text-gray-700">
+                                  <span>Rotation</span>
+                                  <span>{selectedElement.rotation}°</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min="-180"
+                                  max="180"
+                                  value={selectedElement.rotation}
+                                  onChange={(e) => {
+                                    const val = parseInt(e.target.value, 10);
+                                    setCurrentElements((prev) =>
+                                      prev.map((el) => (el.id === selectedElement.id ? { ...el, rotation: val } : el))
+                                    );
+                                  }}
+                                  className="w-full accent-[#80011F] mt-1"
+                                />
+                              </div>
+
+                              {/* Position D-Pad */}
+                              <div>
+                                <label className="text-[11px] font-medium text-gray-700">Position</label>
+                                <div className="mt-1.5 flex flex-col items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => nudgeSelectedElement("up")}
+                                    className="h-6.5 w-8 rounded bg-gray-100 hover:bg-rose-100 text-gray-700 text-xs cursor-pointer"
+                                  >
+                                    ▲
+                                  </button>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => nudgeSelectedElement("left")}
+                                      className="h-6.5 w-8 rounded bg-gray-100 hover:bg-rose-100 text-gray-700 text-xs cursor-pointer"
+                                    >
+                                      ◀
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => nudgeSelectedElement("center")}
+                                      className="h-6.5 px-2.5 rounded bg-rose-50 border border-rose-200 text-[#80011F] text-[10px] font-medium cursor-pointer"
+                                    >
+                                      Center
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => nudgeSelectedElement("right")}
+                                      className="h-6.5 w-8 rounded bg-gray-100 hover:bg-rose-100 text-gray-700 text-xs cursor-pointer"
+                                    >
+                                      ▶
+                                    </button>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => nudgeSelectedElement("down")}
+                                    className="h-6.5 w-8 rounded bg-gray-100 hover:bg-rose-100 text-gray-700 text-xs cursor-pointer"
+                                  >
+                                    ▼
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Remove BG & Enhance */}
+                              {selectedElement.type === "logo" && (
+                                <div className="space-y-2 pt-2 border-t border-rose-100">
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-[11px] font-medium text-gray-800">Remove Background</span>
+                                    <button
+                                      type="button"
+                                      disabled={isProcessingBg}
+                                      onClick={() => handleToggleBgRemoval(selectedElement.id)}
+                                      className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer ${
+                                        selectedElement.hasRemovedBg ? "bg-[#80011F]" : "bg-gray-300"
+                                      }`}
+                                    >
+                                      <span
+                                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                          selectedElement.hasRemovedBg ? "translate-x-4.5" : "translate-x-0.5"
+                                        }`}
+                                      />
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-[11px] font-medium text-gray-800">Enhance Quality</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleEnhance(selectedElement.id)}
+                                      className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer ${
+                                        selectedElement.isEnhanced ? "bg-[#80011F]" : "bg-gray-300"
+                                      }`}
+                                    >
+                                      <span
+                                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                          selectedElement.isEnhanced ? "translate-x-4.5" : "translate-x-0.5"
+                                        }`}
+                                      />
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Opacity */}
+                              <div>
+                                <div className="flex justify-between text-[11px] font-medium text-gray-700">
+                                  <span>Opacity</span>
+                                  <span>{Math.round(selectedElement.opacity * 100)}%</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min="0.2"
+                                  max="1"
+                                  step="0.05"
+                                  value={selectedElement.opacity}
+                                  onChange={(e) => {
+                                    const val = parseFloat(e.target.value);
+                                    setCurrentElements((prev) =>
+                                      prev.map((el) => (el.id === selectedElement.id ? { ...el, opacity: val } : el))
+                                    );
+                                  }}
+                                  className="w-full accent-[#80011F] mt-1"
+                                />
+                              </div>
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <p className="text-[11px] text-gray-500 text-center py-1">
+                          Select a logo layer or upload a new logo to edit dimensions in cm.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 3. Text Properties */}
+              <div className="rounded-xl border border-rose-100 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => toggleRightAccordion("text")}
+                  className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-rose-50/40 transition-colors cursor-pointer"
+                >
+                  <span className="text-xs font-semibold text-gray-800 uppercase tracking-wider">
+                    Text Properties
+                  </span>
+                  <ChevronDown
+                    size={14}
+                    className={`text-gray-500 transition-transform duration-200 ${rightAccordions.text ? "rotate-180" : ""}`}
+                  />
+                </button>
+                <div
+                  className={`grid transition-all duration-200 ease-in-out ${
+                    rightAccordions.text ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
+                  }`}
+                >
+                  <div className="overflow-hidden">
+                    <div className="px-3 pb-3 pt-2 border-t border-rose-100/70 space-y-3">
+                      {selectedElement && selectedElement.type === "text" ? (
+                        <>
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-medium text-gray-700">Edit Text</span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDuplicateElement(selectedElement.id)}
+                                className="text-gray-500 hover:text-[#80011F] p-1 rounded hover:bg-rose-50 cursor-pointer"
+                              >
+                                <Copy size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCurrentElements((prev) => prev.filter((el) => el.id !== selectedElement.id));
+                                  setSelectedElementId(null);
+                                }}
+                                className="text-red-500 hover:text-red-700 p-1 rounded hover:bg-red-50 cursor-pointer"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+                          <input
+                            type="text"
+                            value={selectedElement.text || ""}
+                            onChange={(e) => {
+                              const val = e.target.value;
                               setCurrentElements((prev) =>
-                                prev.map((item) =>
-                                  item.id === el.id ? { ...item, visible: !item.visible } : item
-                                )
+                                prev.map((el) => (el.id === selectedElement.id ? { ...el, text: val } : el))
                               );
                             }}
-                            className="p-1 text-gray-400 hover:text-black"
+                            className="w-full rounded-xl border border-gray-300 px-3 py-1.5 text-xs focus:border-[#80011F] focus:outline-hidden"
+                          />
+                          {selectedElement.isCurved && (
+                            <div>
+                              <div className="flex justify-between text-[11px] text-gray-600">
+                                <span>Arc Curvature</span>
+                                <span>{selectedElement.curvature ?? 35}</span>
+                              </div>
+                              <input
+                                type="range"
+                                min="-60"
+                                max="60"
+                                value={selectedElement.curvature ?? 35}
+                                onChange={(e) => {
+                                  const val = parseInt(e.target.value, 10);
+                                  setCurrentElements((prev) =>
+                                    prev.map((el) => (el.id === selectedElement.id ? { ...el, curvature: val } : el))
+                                  );
+                                }}
+                                className="w-full accent-[#80011F]"
+                              />
+                            </div>
+                          )}
+                          <select
+                            value={selectedElement.fontFamily || "Poppins"}
+                            onChange={(e) =>
+                              setCurrentElements((prev) =>
+                                prev.map((item) =>
+                                  item.id === selectedElement.id ? { ...item, fontFamily: e.target.value } : item
+                                )
+                              )
+                            }
+                            className="w-full rounded-xl border border-gray-300 bg-white px-2.5 py-1.5 text-xs focus:border-[#80011F] focus:outline-hidden"
                           >
-                            {el.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+                            {AVAILABLE_FONTS.map((f) => (
+                              <option key={f.name} value={f.name}>
+                                {f.label}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="flex gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCurrentElements((prev) =>
+                                    prev.map((item) =>
+                                      item.id === selectedElement.id ? { ...item, bold: !item.bold } : item
+                                    )
+                                  )
+                                }
+                                className={`flex-1 rounded-lg border py-1 text-xs ${selectedElement.bold ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"}`}
+                              >
+                                <Bold size={12} className="mx-auto" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCurrentElements((prev) =>
+                                    prev.map((item) =>
+                                      item.id === selectedElement.id ? { ...item, italic: !item.italic } : item
+                                    )
+                                  )
+                                }
+                                className={`flex-1 rounded-lg border py-1 text-xs ${selectedElement.italic ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"}`}
+                              >
+                                <Italic size={12} className="mx-auto" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCurrentElements((prev) =>
+                                    prev.map((item) =>
+                                      item.id === selectedElement.id ? { ...item, underline: !item.underline } : item
+                                    )
+                                  )
+                                }
+                                className={`flex-1 rounded-lg border py-1 text-xs ${selectedElement.underline ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"}`}
+                              >
+                                <Underline size={12} className="mx-auto" />
+                              </button>
+                            </div>
+                            <div className="flex gap-1">
+                              {(["left", "center", "right"] as const).map((al) => (
+                                <button
+                                  key={al}
+                                  type="button"
+                                  onClick={() =>
+                                    setCurrentElements((prev) =>
+                                      prev.map((item) =>
+                                        item.id === selectedElement.id ? { ...item, align: al } : item
+                                      )
+                                    )
+                                  }
+                                  className={`flex-1 rounded-lg border py-1 text-xs ${
+                                    (selectedElement.align || "center") === al
+                                      ? "bg-[#80011F] text-white border-[#80011F]"
+                                      : "bg-white text-gray-700"
+                                  }`}
+                                >
+                                  {al === "left" ? (
+                                    <AlignLeft size={12} className="mx-auto" />
+                                  ) : al === "center" ? (
+                                    <AlignCenter size={12} className="mx-auto" />
+                                  ) : (
+                                    <AlignRight size={12} className="mx-auto" />
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {TEXT_COLOR_PALETTE.map((hex) => (
+                              <button
+                                key={hex}
+                                type="button"
+                                onClick={() =>
+                                  setCurrentElements((prev) =>
+                                    prev.map((item) =>
+                                      item.id === selectedElement.id ? { ...item, color: hex } : item
+                                    )
+                                  )
+                                }
+                                className={`h-5 w-5 rounded-full border cursor-pointer ${
+                                  selectedElement.color === hex ? "ring-2 ring-[#80011F]" : ""
+                                }`}
+                                style={{ backgroundColor: hex }}
+                              />
+                            ))}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-center space-y-2 py-1">
+                          <p className="text-[11px] text-gray-500">Select a text layer or add new text.</p>
+                          <button
+                            type="button"
+                            onClick={() => handleAddNewText("Your Text")}
+                            className="rounded-xl border border-[#80011F]/40 bg-rose-50 px-3 py-1.5 text-xs font-medium text-[#80011F] cursor-pointer"
+                          >
+                            + Add Text
                           </button>
                         </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. Shape Properties */}
+              <div className="rounded-xl border border-rose-100 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => toggleRightAccordion("shape")}
+                  className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-rose-50/40 transition-colors cursor-pointer"
+                >
+                  <span className="text-xs font-semibold text-gray-800 uppercase tracking-wider">
+                    Shape Properties
+                  </span>
+                  <ChevronDown
+                    size={14}
+                    className={`text-gray-500 transition-transform duration-200 ${rightAccordions.shape ? "rotate-180" : ""}`}
+                  />
+                </button>
+                <div
+                  className={`grid transition-all duration-200 ease-in-out ${
+                    rightAccordions.shape ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
+                  }`}
+                >
+                  <div className="overflow-hidden">
+                    <div className="px-3 pb-3 pt-2 border-t border-rose-100/70 space-y-2.5">
+                      {selectedElement && selectedElement.type === "shape" ? (
+                        <>
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-medium text-gray-700 capitalize">
+                              {selectedElement.shapeType || "Shape"}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDuplicateElement(selectedElement.id)}
+                                className="text-gray-500 hover:text-[#80011F] p-1 rounded hover:bg-rose-50 cursor-pointer"
+                              >
+                                <Copy size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCurrentElements((prev) => prev.filter((el) => el.id !== selectedElement.id));
+                                  setSelectedElementId(null);
+                                }}
+                                className="text-red-500 hover:text-red-700 p-1 rounded hover:bg-red-50 cursor-pointer"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {TEXT_COLOR_PALETTE.map((hex) => (
+                              <button
+                                key={hex}
+                                type="button"
+                                onClick={() =>
+                                  setCurrentElements((prev) =>
+                                    prev.map((item) =>
+                                      item.id === selectedElement.id
+                                        ? { ...item, fillColor: hex, strokeColor: hex }
+                                        : item
+                                    )
+                                  )
+                                }
+                                className={`h-5 w-5 rounded-full border cursor-pointer ${
+                                  selectedElement.fillColor === hex ? "ring-2 ring-[#80011F]" : ""
+                                }`}
+                                style={{ backgroundColor: hex }}
+                              />
+                            ))}
+                          </div>
+                          <div>
+                            <div className="flex justify-between text-[11px] text-gray-600">
+                              <span>Opacity</span>
+                              <span>{Math.round(selectedElement.opacity * 100)}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min="0.2"
+                              max="1"
+                              step="0.05"
+                              value={selectedElement.opacity}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                setCurrentElements((prev) =>
+                                  prev.map((el) => (el.id === selectedElement.id ? { ...el, opacity: val } : el))
+                                );
+                              }}
+                              className="w-full accent-[#80011F]"
+                            />
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-center space-y-2 py-1">
+                          <p className="text-[11px] text-gray-500">Select a shape or add one.</p>
+                          <div className="flex justify-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleAddShape("square")}
+                              className="rounded-lg border px-2.5 py-1 text-[11px] text-gray-700 hover:border-[#80011F] cursor-pointer"
+                            >
+                              + Square
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleAddShape("circle")}
+                              className="rounded-lg border px-2.5 py-1 text-[11px] text-gray-700 hover:border-[#80011F] cursor-pointer"
+                            >
+                              + Circle
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 5. Print Settings */}
+              <div className="rounded-xl border border-rose-100 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => toggleRightAccordion("print")}
+                  className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-rose-50/40 transition-colors cursor-pointer"
+                >
+                  <span className="text-xs font-semibold text-gray-800 uppercase tracking-wider">
+                    Print Settings
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="text-[10px] text-[#80011F]">{printType}</span>
+                    <ChevronDown
+                      size={14}
+                      className={`text-gray-500 transition-transform duration-200 ${rightAccordions.print ? "rotate-180" : ""}`}
+                    />
+                  </span>
+                </button>
+                <div
+                  className={`grid transition-all duration-200 ease-in-out ${
+                    rightAccordions.print ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
+                  }`}
+                >
+                  <div className="overflow-hidden">
+                    <div className="px-3 pb-3 pt-2 border-t border-rose-100/70 space-y-2.5">
+                      <div>
+                        <span className="text-[11px] font-medium text-gray-700 block mb-1">Print Type</span>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(["Full Colour", "White", "Black"] as const).map((pt) => (
+                            <button
+                              key={`rp-${pt}`}
+                              type="button"
+                              onClick={() => setPrintType(pt)}
+                              className={`rounded-lg border py-1 text-[11px] font-medium cursor-pointer ${
+                                printType === pt
+                                  ? "bg-[#80011F] text-white border-[#80011F]"
+                                  : "bg-white text-gray-700 border-gray-200"
+                              }`}
+                            >
+                              {pt}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    );
-                  })}
+                      {activeSide === "front" && (
+                        <div>
+                          <span className="text-[11px] font-medium text-gray-700 block mb-1">Front Preset</span>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(["Left Chest", "Right Chest", "Center Chest"] as const).map((pos) => (
+                              <button
+                                key={`rp-fp-${pos}`}
+                                type="button"
+                                onClick={() => applyFrontPreset(pos)}
+                                className={`rounded-lg border py-1 text-[10px] font-medium cursor-pointer ${
+                                  frontPreset === pos
+                                    ? "bg-[#80011F] text-white border-[#80011F]"
+                                    : "bg-white text-gray-700 border-gray-200"
+                                }`}
+                              >
+                                {pos}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {activeSide === "back" && (
+                        <div>
+                          <span className="text-[11px] font-medium text-gray-700 block mb-1">Back Preset</span>
+                          <div className="grid grid-cols-2 gap-1">
+                            {(["Upper Back", "Center Back", "Full Back", "None"] as const).map((pos) => (
+                              <button
+                                key={`rp-bp-${pos}`}
+                                type="button"
+                                onClick={() => applyBackPreset(pos)}
+                                className={`rounded-lg border py-1 text-[10px] font-medium cursor-pointer ${
+                                  backPreset === pos
+                                    ? "bg-[#80011F] text-white border-[#80011F]"
+                                    : "bg-white text-gray-700 border-gray-200"
+                                }`}
+                              >
+                                {pos}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {(activeSide === "left" || activeSide === "right") && (
+                        <div>
+                          <span className="text-[11px] font-medium text-gray-700 block mb-1">
+                            {activeSide === "left" ? "Left Hand Preset" : "Right Hand Preset"}
+                          </span>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(["Sleeve", "Upper Side", "Side Center"] as const).map((pos) => (
+                              <button
+                                key={`rp-sp-${pos}`}
+                                type="button"
+                                onClick={() => applySidePreset(pos)}
+                                className={`rounded-lg border py-1 text-[10px] font-medium cursor-pointer ${
+                                  sidePreset === pos
+                                    ? "bg-[#80011F] text-white border-[#80011F]"
+                                    : "bg-white text-gray-700 border-gray-200"
+                                }`}
+                              >
+                                {pos}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 6. Layers */}
+              <div className="rounded-xl border border-rose-100 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => toggleRightAccordion("layers")}
+                  className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-rose-50/40 transition-colors cursor-pointer"
+                >
+                  <span className="text-xs font-semibold text-gray-800 uppercase tracking-wider">
+                    Layers ({currentElements.length})
+                  </span>
+                  <ChevronDown
+                    size={14}
+                    className={`text-gray-500 transition-transform duration-200 ${rightAccordions.layers ? "rotate-180" : ""}`}
+                  />
+                </button>
+                <div
+                  className={`grid transition-all duration-200 ease-in-out ${
+                    rightAccordions.layers ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
+                  }`}
+                >
+                  <div className="overflow-hidden">
+                    <div className="px-3 pb-3 pt-2 border-t border-rose-100/70 space-y-1.5">
+                      {currentElements.length === 0 ? (
+                        <p className="text-[11px] text-gray-500 text-center py-2">No layers on this view yet.</p>
+                      ) : (
+                        currentElements.map((el) => {
+                          const isSelected = el.id === selectedElementId;
+                          return (
+                            <div
+                              key={el.id}
+                              onClick={() => selectElementAndOpenPanel(el)}
+                              className={`flex items-center justify-between gap-2 p-2 rounded-xl border text-xs cursor-pointer transition-all ${
+                                isSelected
+                                  ? "bg-rose-50 border-[#80011F] font-semibold text-[#80011F]"
+                                  : "bg-white border-gray-200 text-gray-700 hover:border-gray-300"
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 truncate">
+                                {el.type === "logo" ? (
+                                  <Scan size={13} />
+                                ) : el.type === "image" ? (
+                                  <Upload size={13} />
+                                ) : (
+                                  <Type size={13} />
+                                )}
+                                <span className="truncate">{el.name}</span>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleMoveLayer(el.id, "up");
+                                  }}
+                                  className="p-0.5 text-gray-400 hover:text-black"
+                                  title="Bring Forward"
+                                >
+                                  ▲
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleMoveLayer(el.id, "down");
+                                  }}
+                                  className="p-0.5 text-gray-400 hover:text-black"
+                                  title="Send Backward"
+                                >
+                                  ▼
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCurrentElements((prev) =>
+                                      prev.map((item) =>
+                                        item.id === el.id ? { ...item, visible: !item.visible } : item
+                                      )
+                                    );
+                                  }}
+                                  className="p-0.5 text-gray-400 hover:text-black"
+                                >
+                                  {el.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCurrentElements((prev) => prev.filter((item) => item.id !== el.id));
+                                    if (selectedElementId === el.id) setSelectedElementId(null);
+                                  }}
+                                  className="p-0.5 text-gray-400 hover:text-red-600"
+                                  title="Delete Layer"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -3019,7 +4803,17 @@ export function DesignStudioModal({
             )}
 
             {/* Quick Actions Drawer / Sheet based on mobile tab */}
-            <div className="p-3 bg-white border-b border-rose-100 max-h-[190px] overflow-y-auto">
+            <div className="p-3 bg-white border-b border-rose-100 max-h-[240px] overflow-y-auto overflow-x-hidden">
+              {mobileActiveTab === "tipping" && (
+                <TippingControlsPanel
+                  compact
+                  tippingConfig={tippingConfig}
+                  onChange={setTippingConfig}
+                  publicMeta={publicTippingMeta}
+                  activeSide={activeSide}
+                />
+              )}
+
               {mobileActiveTab === "product" && (
                 <div className="flex flex-col gap-2.5">
                   <div className="flex flex-col gap-1.5">
@@ -3050,32 +4844,46 @@ export function DesignStudioModal({
                       ))}
                     </div>
                   </div>
-                  {/* Mobile Front/Back Switcher */}
-                  <div className="flex items-center justify-between pt-1">
-                    <span className="text-[11px] font-bold text-gray-700">Side View:</span>
-                    <div className="flex items-center rounded-xl bg-gray-100 p-0.5 border border-gray-200">
-                      <button
-                        type="button"
-                        onClick={() => handleSwitchSide("front")}
-                        className={`rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${activeSide === "front" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-700"
+                  {/* Mobile Four-Side Switcher */}
+                  <div className="flex items-center justify-between pt-1 gap-2">
+                    <span className="text-[11px] font-bold text-gray-700 shrink-0">Side View:</span>
+                    <div className="flex items-center rounded-xl bg-gray-100 p-0.5 border border-gray-200 overflow-x-auto">
+                      {(
+                        [
+                          { key: "front", label: "Front" },
+                          { key: "back", label: "Back" },
+                          { key: "left", label: "Left Hand" },
+                          { key: "right", label: "Right Hand" },
+                        ] as const
+                      ).map((v) => (
+                        <button
+                          key={v.key}
+                          type="button"
+                          onClick={() => handleSwitchSide(v.key)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-all cursor-pointer whitespace-nowrap ${
+                            activeSide === v.key
+                              ? "bg-[#80011F] text-white shadow-xs"
+                              : "text-gray-700"
                           }`}
-                      >
-                        Front
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSwitchSide("back")}
-                        className={`rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${activeSide === "back" ? "bg-[#80011F] text-white shadow-xs" : "text-gray-700"
-                          }`}
-                      >
-                        Back
-                      </button>
+                        >
+                          {v.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
 
                   {/* Position Presets for active side */}
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[11px] font-bold text-gray-700">{activeSide === "front" ? "Front" : "Back"} Preset:</span>
+                    <span className="text-[11px] font-bold text-gray-700">
+                      {activeSide === "front"
+                        ? "Front"
+                        : activeSide === "back"
+                          ? "Back"
+                          : activeSide === "left"
+                            ? "Left Hand"
+                            : "Right Hand"}{" "}
+                      Preset:
+                    </span>
                     {activeSide === "front" ? (
                       (["Left Chest", "Right Chest", "Center Chest"] as const).map((pos) => (
                         <button
@@ -3088,7 +4896,7 @@ export function DesignStudioModal({
                           {pos}
                         </button>
                       ))
-                    ) : (
+                    ) : activeSide === "back" ? (
                       (["Upper Back", "Center Back", "Full Back", "None"] as const).map((pos) => (
                         <button
                           key={pos}
@@ -3096,6 +4904,21 @@ export function DesignStudioModal({
                           onClick={() => applyBackPreset(pos)}
                           className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border ${backPreset === pos ? "bg-[#80011F] text-white border-[#80011F]" : "bg-white text-gray-700"
                             }`}
+                        >
+                          {pos}
+                        </button>
+                      ))
+                    ) : (
+                      (["Sleeve", "Upper Side", "Side Center"] as const).map((pos) => (
+                        <button
+                          key={pos}
+                          type="button"
+                          onClick={() => applySidePreset(pos)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border ${
+                            sidePreset === pos
+                              ? "bg-[#80011F] text-white border-[#80011F]"
+                              : "bg-white text-gray-700"
+                          }`}
                         >
                           {pos}
                         </button>
@@ -3117,7 +4940,17 @@ export function DesignStudioModal({
                       className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#80011F] bg-rose-50 text-xs font-bold text-[#80011F]"
                     >
                       <Upload size={14} />
-                      <span>Upload Logo ({activeSide === "front" ? "Front" : "Back"})</span>
+                      <span>
+                        Upload Logo (
+                        {activeSide === "front"
+                          ? "Front"
+                          : activeSide === "back"
+                            ? "Back"
+                            : activeSide === "left"
+                              ? "Left Hand"
+                              : "Right Hand"}
+                        )
+                      </span>
                     </button>
                     {selectedElement?.type === "logo" && (
                       <button
@@ -3310,8 +5143,8 @@ export function DesignStudioModal({
               )}
             </div>
 
-            {/* 4 Bottom Navigation Buttons */}
-            <div className="grid grid-cols-4 p-2 gap-1 bg-[#FFF9FA]">
+            {/* 5 Bottom Navigation Buttons */}
+            <div className="grid grid-cols-5 p-2 gap-1 bg-[#FFF9FA]">
               <button
                 type="button"
                 onClick={() => setMobileActiveTab("product")}
@@ -3320,6 +5153,15 @@ export function DesignStudioModal({
               >
                 <Palette size={16} />
                 <span>Product</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileActiveTab("tipping")}
+                className={`flex flex-col items-center gap-1 py-1 rounded-xl text-[10px] font-bold ${mobileActiveTab === "tipping" ? "text-[#80011F]" : "text-gray-500"
+                  }`}
+              >
+                <Sparkles size={16} />
+                <span>Tipping</span>
               </button>
               <button
                 type="button"

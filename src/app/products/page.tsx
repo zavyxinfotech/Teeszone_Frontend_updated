@@ -86,9 +86,13 @@ CATEGORY_MAP["withoutzip"] = CATEGORY_MAP["without-zip"];
 export async function generateMetadata({
   searchParams,
 }: {
-  searchParams?: Promise<{ category?: string }>;
+  searchParams?: Promise<{ category?: string; search?: string; q?: string }>;
 }): Promise<Metadata> {
   const sp = searchParams ? await searchParams : {};
+  const searchQuery = (sp?.search ?? sp?.q)?.trim();
+  if (searchQuery) {
+    return { title: `Search: ${searchQuery} | TeesZone` };
+  }
   const rawCat = sp?.category?.toLowerCase();
   const cat = rawCat === "specialty" || rawCat === "speciality" ? undefined : rawCat;
   if (!cat) return { title: "All Products | TeesZone" };
@@ -102,11 +106,14 @@ export async function generateMetadata({
 export default async function ProductsPage({
   searchParams,
 }: {
-  searchParams?: Promise<{ category?: string }>;
+  searchParams?: Promise<{ category?: string; search?: string; q?: string; color?: string; size?: string }>;
 }) {
   const sp = searchParams ? await searchParams : {};
   const rawCat = sp?.category?.toLowerCase();
   const category = rawCat === "specialty" || rawCat === "speciality" ? undefined : rawCat;
+  const searchQuery = (sp?.search ?? sp?.q)?.trim() || "";
+  const colorFilter = sp?.color?.trim() || "";
+  const sizeFilter = sp?.size?.trim() || "";
   const [allProducts] = await Promise.all([getProducts()]);
 
   let pageTitle = "All Products";
@@ -118,14 +125,76 @@ export default async function ProductsPage({
     if (matched) {
       pageTitle = matched.title;
       pageDesc = matched.desc;
-      filtered = matched.slugs
+      const curated = matched.slugs
         .map((s) => allProducts.find((p) => p.slug === s || p.id === s))
         .filter((p): p is (typeof allProducts)[number] => Boolean(p));
+      const seen = new Set(curated.map((p) => p.id));
+      const matchedSet = new Set(matched.slugs);
+      const extras = allProducts.filter((p) => {
+        if (seen.has(p.id)) return false;
+        if (p.collections.some((c) => matchedSet.has(c))) return true;
+        const slugLower = p.slug.toLowerCase();
+        const nameLower = p.name.toLowerCase();
+        const isWomenOrKids = slugLower.includes("women") || slugLower.includes("kid");
+        if (category === "polo-t-shirts" || category === "polo") {
+          return !isWomenOrKids && (slugLower.includes("polo") || nameLower.includes("polo"));
+        }
+        if (category === "men") {
+          return (
+            !isWomenOrKids &&
+            (slugLower.includes("mens-") ||
+              slugLower.includes("polo") ||
+              slugLower.includes("round-neck") ||
+              slugLower.includes("oversize"))
+          );
+        }
+        return false;
+      });
+      filtered = [...curated, ...extras];
     } else {
       filtered = allProducts.filter((p) =>
         p.collections.includes(category) || p.slug.includes(category)
       );
     }
+  }
+
+  if (searchQuery) {
+    const q = searchQuery.toLowerCase();
+    pageTitle = category ? `${pageTitle} · "${searchQuery}"` : `Search: "${searchQuery}"`;
+    filtered = filtered.filter((p) => {
+      const hay = [
+        p.name,
+        p.slug,
+        p.fabric,
+        p.description,
+        p.sku ?? "",
+        p.seoTitle ?? "",
+        String(p.gsm),
+        ...p.features,
+        ...p.colors.map((c) => c.name),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  if (colorFilter) {
+    const cLower = colorFilter.toLowerCase();
+    filtered = filtered.filter((p) =>
+      p.colors.some((c) => c.name.toLowerCase() === cLower),
+    );
+  }
+
+  if (sizeFilter) {
+    const sLower = sizeFilter.toLowerCase();
+    const sAlias = sLower === "xxl" ? "2xl" : sLower === "2xl" ? "xxl" : sLower;
+    filtered = filtered.filter((p) =>
+      p.sizes.some((s) => {
+        const lower = s.toLowerCase();
+        return lower === sLower || lower === sAlias;
+      }),
+    );
   }
 
   const displayProducts = filtered;

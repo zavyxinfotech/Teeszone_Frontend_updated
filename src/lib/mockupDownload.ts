@@ -8,10 +8,14 @@
  * - Deep burgundy (#80011F) footer contact bar (75500 67723 | teeszone.in)
  */
 
+import { assetUrl } from "@/lib/site";
+
 export interface BrandedMockupOptions {
   productName: string;
   frontImageUrl: string;
   backImageUrl?: string;
+  leftImageUrl?: string | null;
+  rightImageUrl?: string | null;
   colorName?: string;
   companyName?: string;
 }
@@ -35,8 +39,9 @@ function loadImageSafe(src: string): Promise<HTMLImageElement> {
 export async function generateAndDownloadBrandedMockup(
   options: BrandedMockupOptions
 ): Promise<void> {
+  const hasSideViews = Boolean(options.leftImageUrl || options.rightImageUrl);
   const width = 2400;
-  const height = 1400;
+  const height = hasSideViews ? 2280 : 1400;
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -69,113 +74,103 @@ export async function generateAndDownloadBrandedMockup(
   ctx.fillStyle = "#736A6E";
   ctx.font = "600 24px Poppins, sans-serif";
   const colorText = options.colorName ? `Colour: ${options.colorName} • ` : "";
-  ctx.fillText(`${colorText}Customised T-Shirt Mockup Presentation`, 90, 108);
+  ctx.fillText(
+    `${colorText}${hasSideViews ? "Four-View " : ""}Customised T-Shirt Mockup Presentation`,
+    90,
+    108
+  );
 
   // 3. Top-Right Header: TeesZone Logo Branding
   try {
-    const logoImg = await loadImageSafe("/logo.webp");
+    const logoImg = await loadImageSafe(assetUrl("/logo.webp"));
     const logoRatio = logoImg.width / logoImg.height;
     const logoH = 68;
     const logoW = Math.round(logoH * logoRatio);
     ctx.drawImage(logoImg, width - 90 - logoW, 46, logoW, logoH);
   } catch {
-    // Fallback text branding if logo.webp cannot be loaded
     ctx.fillStyle = "#80011F";
     ctx.font = "900 38px Montserrat, sans-serif";
     ctx.textAlign = "right";
     ctx.fillText("TEESZONE", width - 90, 50);
   }
 
-  // 4. Center Area: Both T-Shirts (Left = Front View, Right = Back View)
   const contentTop = 160;
   const viewWidth = 1040;
-  const viewHeight = 980;
+  const viewHeight = hasSideViews ? 860 : 980;
+  const leftColX = 100;
+  const rightColX = 1260;
 
-  // Front View (Left)
-  const frontBoxX = 100;
-  const frontBoxY = contentTop;
+  const drawContainedGarmentWithLabel = async (
+    imgUrl: string | undefined | null,
+    label: string,
+    boxX: number,
+    boxY: number
+  ) => {
+    if (imgUrl) {
+      try {
+        const img = await loadImageSafe(imgUrl);
+        const imgW = img.naturalWidth || img.width;
+        const imgH = img.naturalHeight || img.height;
 
-  // Back View (Right)
-  const backBoxX = 1260;
-  const backBoxY = contentTop;
+        const scale = Math.min(viewWidth / imgW, viewHeight / imgH) * 0.94;
+        const renderW = Math.round(imgW * scale);
+        const renderH = Math.round(imgH * scale);
 
-  // Helper to draw garment contained inside box without cropping
-  const drawContainedGarment = async (imgUrl: string, boxX: number, boxY: number) => {
-    try {
-      const img = await loadImageSafe(imgUrl);
-      const imgW = img.naturalWidth || img.width;
-      const imgH = img.naturalHeight || img.height;
+        const renderX = boxX + Math.round((viewWidth - renderW) / 2);
+        const renderY = boxY + Math.round((viewHeight - renderH) / 2);
 
-      const scale = Math.min(viewWidth / imgW, viewHeight / imgH) * 0.96;
-      const renderW = Math.round(imgW * scale);
-      const renderH = Math.round(imgH * scale);
-
-      const renderX = boxX + Math.round((viewWidth - renderW) / 2);
-      const renderY = boxY + Math.round((viewHeight - renderH) / 2);
-
-      // Subtle garment shadow
-      ctx.save();
-      ctx.shadowColor = "rgba(0, 0, 0, 0.08)";
-      ctx.shadowBlur = 28;
-      ctx.shadowOffsetY = 14;
-      ctx.drawImage(img, renderX, renderY, renderW, renderH);
-      ctx.restore();
-    } catch {
-      // Draw placeholder if image load failed
-      ctx.fillStyle = "#EAE5DE";
-      ctx.fillRect(boxX + 100, boxY + 100, viewWidth - 200, viewHeight - 200);
+        ctx.save();
+        ctx.shadowColor = "rgba(0, 0, 0, 0.08)";
+        ctx.shadowBlur = 28;
+        ctx.shadowOffsetY = 14;
+        ctx.drawImage(img, renderX, renderY, renderW, renderH);
+        ctx.restore();
+      } catch {
+        ctx.fillStyle = "#EAE5DE";
+        ctx.fillRect(boxX + 100, boxY + 100, viewWidth - 200, viewHeight - 200);
+      }
+    } else {
+      ctx.fillStyle = "#EFEAE3";
+      ctx.fillRect(boxX + 140, boxY + 100, viewWidth - 280, viewHeight - 200);
     }
+
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const centerX = boxX + viewWidth / 2;
+    const badgeY = boxY + viewHeight + 22;
+
+    ctx.fillStyle = "rgba(128, 1, 31, 0.08)";
+    drawRoundedRect(ctx, centerX - 115, badgeY - 18, 230, 36, 18);
+    ctx.fill();
+
+    ctx.fillStyle = "#80011F";
+    ctx.font = "bold 18px Poppins, sans-serif";
+    ctx.fillText(label, centerX, badgeY);
+    ctx.restore();
   };
 
-  // Draw Front Image
   const frontSrc = options.frontImageUrl || "/products/polo-black-front-3d.png";
-  await drawContainedGarment(frontSrc, frontBoxX, frontBoxY);
-
-  // Draw Front View Pill Badge
-  ctx.save();
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  const frontCenterX = frontBoxX + viewWidth / 2;
-  const badgeY = frontBoxY + viewHeight + 20;
-
-  ctx.fillStyle = "rgba(128, 1, 31, 0.08)";
-  drawRoundedRect(ctx, frontCenterX - 95, badgeY - 18, 190, 36, 18);
-  ctx.fill();
-
-  ctx.fillStyle = "#80011F";
-  ctx.font = "bold 18px Poppins, sans-serif";
-  ctx.fillText("FRONT VIEW", frontCenterX, badgeY);
-  ctx.restore();
-
-  // Draw Back Image
   const backSrc =
     options.backImageUrl ||
     (options.frontImageUrl.includes("back") ? options.frontImageUrl : "/products/polo-black-back-3d.png");
-  await drawContainedGarment(backSrc, backBoxX, backBoxY);
 
-  // Draw Back View Pill Badge
-  ctx.save();
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  const backCenterX = backBoxX + viewWidth / 2;
+  await drawContainedGarmentWithLabel(frontSrc, "FRONT VIEW", leftColX, contentTop);
+  await drawContainedGarmentWithLabel(backSrc, "BACK VIEW", rightColX, contentTop);
 
-  ctx.fillStyle = "rgba(128, 1, 31, 0.08)";
-  drawRoundedRect(ctx, backCenterX - 95, badgeY - 18, 190, 36, 18);
-  ctx.fill();
+  if (hasSideViews) {
+    const row2Top = contentTop + viewHeight + 90;
+    await drawContainedGarmentWithLabel(options.leftImageUrl, "LEFT HAND VIEW", leftColX, row2Top);
+    await drawContainedGarmentWithLabel(options.rightImageUrl, "RIGHT HAND VIEW", rightColX, row2Top);
+  }
 
-  ctx.fillStyle = "#80011F";
-  ctx.font = "bold 18px Poppins, sans-serif";
-  ctx.fillText("BACK VIEW", backCenterX, badgeY);
-  ctx.restore();
-
-  // 5. Bottom Deep Burgundy Contact Bar
+  // Bottom Deep Burgundy Contact Bar
   const footerHeight = 90;
   const footerY = height - footerHeight;
 
   ctx.fillStyle = "#80011F";
   ctx.fillRect(0, footerY, width, footerHeight);
 
-  // Contact Information centered in footer
   ctx.fillStyle = "#FFF8F2";
   ctx.font = "600 24px Poppins, sans-serif";
   ctx.textAlign = "center";
@@ -184,7 +179,6 @@ export async function generateAndDownloadBrandedMockup(
   const contactText = "📞  75500 67723          🌐  teeszone.in          ✨  Custom Corporate Apparel & Uniforms";
   ctx.fillText(contactText, width / 2, footerY + footerHeight / 2);
 
-  // 6. Trigger Automatic Download
   const dataUrl = canvas.toDataURL("image/png");
   const link = document.createElement("a");
   const safeFilename = `${options.productName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-custom-mockup.png`;

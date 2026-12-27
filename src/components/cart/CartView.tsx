@@ -115,6 +115,7 @@ export function CartView({ products }: { products: Product[] }) {
           body: JSON.stringify({
             amount: subtotal,
             items: priced.map((p) => ({
+              draftUuid: p.draftUuid || p.customDesign?.draftUuid || undefined,
               slug: p.slug,
               name: p.name,
               color: p.colorName,
@@ -300,7 +301,52 @@ export function CartView({ products }: { products: Product[] }) {
                       style={{ backgroundColor: l.colorHex }}
                     />
                     {l.colorName} · Size {l.size}
+                    {(l.customDesign || l.frontPreviewUrl) && (
+                      <span className="rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-[#80011F]">
+                        Customized
+                      </span>
+                    )}
                   </p>
+                  {l.customNote && (
+                    <p className="mt-1 text-[11px] text-body/80 line-clamp-1">
+                      {l.customNote}
+                    </p>
+                  )}
+                  {l.customDesign?.tipping &&
+                    (l.customDesign.tipping.collar?.type !== "none" ||
+                      l.customDesign.tipping.leftSleeve?.type !== "none" ||
+                      l.customDesign.tipping.rightSleeve?.type !== "none") && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {l.customDesign.tipping.collar?.type !== "none" && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-ink">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full border border-black/15"
+                              style={{ backgroundColor: l.customDesign.tipping.collar.colorHex }}
+                            />
+                            Collar: {l.customDesign.tipping.collar.type}
+                          </span>
+                        )}
+                        {l.customDesign.tipping.leftSleeve?.type !== "none" && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-ink">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full border border-black/15"
+                              style={{ backgroundColor: l.customDesign.tipping.leftSleeve.colorHex }}
+                            />
+                            {l.customDesign.tipping.syncBothSleeves ? "Sleeves" : "L.Sleeve"}: {l.customDesign.tipping.leftSleeve.type}
+                          </span>
+                        )}
+                        {!l.customDesign.tipping.syncBothSleeves &&
+                          l.customDesign.tipping.rightSleeve?.type !== "none" && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-ink">
+                              <span
+                                className="h-2.5 w-2.5 rounded-full border border-black/15"
+                                style={{ backgroundColor: l.customDesign.tipping.rightSleeve.colorHex }}
+                              />
+                              R.Sleeve: {l.customDesign.tipping.rightSleeve.type}
+                            </span>
+                          )}
+                      </div>
+                    )}
                   <p className="mt-1.5 text-sm font-bold text-ink">
                     ₹ {l.unitPrice}
                     <span className="font-normal text-body">/pc</span>

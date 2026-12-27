@@ -9,6 +9,7 @@ import { GoogleButton, googleEnabled } from "@/components/auth/GoogleButton";
 import { Divider, ErrorBox, Field, inputCls, PasswordInput } from "@/components/auth/fields";
 import { safeNext } from "@/components/auth/LoginView";
 import { useAuth } from "@/lib/auth";
+import { readDraftPointers } from "@/lib/customizationPersistence";
 
 export function RegisterView() {
   const { register, loginWithGoogle, user, ready } = useAuth();
@@ -28,6 +29,17 @@ export function RegisterView() {
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
+  const [hasClientDraft, setHasClientDraft] = useState(false);
+  const hasSavedDraft = next.includes("draft=") || hasClientDraft;
+
+  useEffect(() => {
+    if (!next.includes("/products/")) return;
+    const timer = setTimeout(() => {
+      const ptrs = Object.keys(readDraftPointers());
+      if (ptrs.length > 0) setHasClientDraft(true);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [next]);
 
   useEffect(() => {
     if (ready && user) router.replace(next);
@@ -80,6 +92,11 @@ export function RegisterView() {
       className="max-w-xl md:max-w-2xl lg:max-w-3xl"
     >
       <div className="space-y-5">
+        {hasSavedDraft && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-4 py-3 text-xs text-[#80011F]">
+            Your customized product design is safely saved and will be automatically restored once you complete registration.
+          </div>
+        )}
         {googleEnabled && (
           <>
             <GoogleButton onCredential={handleGoogle} />
@@ -231,7 +248,10 @@ export function RegisterView() {
 
         <p className="text-center text-sm text-body">
           Already have an account?{" "}
-          <Link href="/login" className=" text-accent hover:underline">
+          <Link
+            href={`/login${next !== "/account" ? `?next=${encodeURIComponent(next)}` : ""}`}
+            className="text-accent hover:underline"
+          >
             Sign in
           </Link>
         </p>

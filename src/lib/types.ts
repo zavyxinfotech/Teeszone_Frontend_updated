@@ -16,10 +16,17 @@ export interface Segment {
 }
 
 export interface ProductColor {
+  tshirtColorId?: number;
   name: string;
   hex: string;
   image: string;
   backImage?: string;
+  leftImage?: string;
+  rightImage?: string;
+  proxyFront?: string;
+  proxyBack?: string;
+  proxyLeft?: string;
+  proxyRight?: string;
   chestImage?: string;
   detailImage?: string;
   image4?: string;
@@ -40,6 +47,8 @@ export interface ProductColorModel {
   colorHex: string;
   frontModelUrl: string;
   backModelUrl: string;
+  leftModelUrl?: string;
+  rightModelUrl?: string;
   s3ObjectKey?: string;
   isActive?: boolean;
 }
@@ -61,6 +70,10 @@ export interface Product {
   id: string;
   name: string;
   slug: string;
+  sku?: string | null;
+  inventory?: number;
+  customizable?: boolean;
+  isActive?: boolean;
   collections: string[]; // collection slugs this product appears in
   description: string;
   fit: string; // one-line fit statement shown in the FIT block
@@ -79,6 +92,8 @@ export interface Product {
   offerPct?: number;
   ordersDelivered?: number;
   sizeChartImage?: string | null;
+  seoTitle?: string | null;
+  seoDescription?: string | null;
 }
 
 export interface Review {

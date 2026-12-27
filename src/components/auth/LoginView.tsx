@@ -8,6 +8,7 @@ import { AuthShell } from "@/components/auth/AuthShell";
 import { GoogleButton, googleEnabled } from "@/components/auth/GoogleButton";
 import { Divider, ErrorBox, Field, inputCls, PasswordInput } from "@/components/auth/fields";
 import { useAuth } from "@/lib/auth";
+import { readDraftPointers } from "@/lib/customizationPersistence";
 
 // only allow same-site ?next= paths
 export function safeNext(raw: string | null, fallback = "/account"): string {
@@ -24,6 +25,17 @@ export function LoginView() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
+  const [hasClientDraft, setHasClientDraft] = useState(false);
+  const hasSavedDraft = next.includes("draft=") || hasClientDraft;
+
+  useEffect(() => {
+    if (!next.includes("/products/")) return;
+    const timer = setTimeout(() => {
+      const ptrs = Object.keys(readDraftPointers());
+      if (ptrs.length > 0) setHasClientDraft(true);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [next]);
 
   // already signed in, skip the form
   useEffect(() => {
@@ -59,6 +71,11 @@ export function LoginView() {
   return (
     <AuthShell title="Sign In" subtitle="Use your email and password, or continue with Google.">
       <div className="space-y-5">
+        {hasSavedDraft && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-4 py-3 text-xs text-[#80011F]">
+            Your customized product design is safely saved and will be automatically restored after you sign in.
+          </div>
+        )}
         {googleEnabled && (
           <>
             <GoogleButton onCredential={handleGoogle} />

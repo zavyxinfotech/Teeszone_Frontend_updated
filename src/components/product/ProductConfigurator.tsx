@@ -41,9 +41,19 @@ import { BrandDesignerModal } from "./BrandDesignerModal";
 import {
   DesignStudioModal,
   CustomDesignResult,
+  StudioDraftSnapshot,
   getPolo3DModel,
 } from "./design-studio/DesignStudioModal";
 import { generateAndDownloadBrandedMockup } from "@/lib/mockupDownload";
+import {
+  clearCustomizationDraftStorage,
+  draftToCustomDesignResult,
+  generateDraftUuid,
+  getOrCreateProductDraftUuid,
+  loadRestorableDraft,
+  saveCustomizationDraft,
+  type PersistedCustomizationDraft,
+} from "@/lib/customizationPersistence";
 
 /**
  * Dynamically determines the customized apparel option label based on the product category.
@@ -146,9 +156,10 @@ export function getProductSizeConfig(product: Product): {
     };
   }
 
-  // Men's / Adult Polo, Round Neck, Oversize (based on mens-polo-size-chart.webp: S 38", M 40", L 42", XL 44", 2XL 46", 3XL 48")
+  // Men's / Adult Polo, Round Neck, Oversize (based on mens-polo-size-chart.webp: S 38", M 40", L 42", XL 44", 2XL 46", 3XL 48", 4XL 50")
+  const has4XL = Array.isArray(product.sizes) && product.sizes.includes("4XL");
   return {
-    sizes: ["S", "M", "L", "XL", "2XL", "3XL"],
+    sizes: has4XL ? product.sizes : ["S", "M", "L", "XL", "2XL", "3XL"],
     sizeGuide: {
       S: '38"',
       M: '40"',
@@ -157,6 +168,7 @@ export function getProductSizeConfig(product: Product): {
       "2XL": '46"',
       XXL: '46"',
       "3XL": '48"',
+      "4XL": '50"',
     },
   };
 }
@@ -195,6 +207,11 @@ export function ProductConfigurator({
     [product]
   );
   const [colorIdx, setColorIdx] = useState(0);
+  const fallbackColor = useMemo(
+    () => product.colors.find((c) => Boolean(c.image)) ?? product.colors[0],
+    [product.colors]
+  );
+  const color = product.colors[colorIdx] ?? fallbackColor;
   const [sizeChartOpen, setSizeChartOpen] = useState(false);
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const [brandDesignerOpen, setBrandDesignerOpen] = useState(false);
@@ -244,63 +261,14 @@ export function ProductConfigurator({
     ? `teeszone_custom_design_u_${user.id}_${product.slug}`
     : `teeszone_custom_design_guest_${product.slug}`;
 
+  const [draftUuid, setDraftUuid] = useState<string>(() =>
+    typeof window !== "undefined" ? getOrCreateProductDraftUuid(product.slug) : ""
+  );
   const [savedCustomDesign, setSavedCustomDesign] = useState<CustomDesignResult | null>(null);
-
-  // Strictly sync user-isolated custom design on active user / product change
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    try {
-      const raw = localStorage.getItem(customDesignStorageKey);
-      if (raw) {
-        setSavedCustomDesign(JSON.parse(raw));
-        return;
-      }
-    } catch { }
-
-    // If not in local storage and user is logged in, try fetching from backend
-    if (token) {
-      const backendUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4010/api";
-      fetch(`${backendUrl}/custom-designs/${product.slug}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-        .then((res) => res.json())
-        .then((json) => {
-          const design = json?.data?.design;
-          if (design && design.frontPreviewUrl) {
-            const restored: CustomDesignResult = design.customizationData || {
-              productId: design.productId || product.id,
-              productSlug: design.productSlug || product.slug,
-              productName: design.productName || product.name,
-              colorName: design.colorName || "Black",
-              colorHex: design.colorHex || "#1E1E1E",
-              garmentImageFront: design.garmentImageFront || "",
-              garmentImageBack: design.garmentImageBack || "",
-              frontPreviewUrl: design.frontPreviewUrl,
-              backPreviewUrl: design.backPreviewUrl || design.frontPreviewUrl,
-              frontLogoUrl: design.frontLogoUrl || design.logoUrl,
-              backLogoUrl: design.backLogoUrl,
-              companyName: design.companyName || "",
-              frontPositionPreset: design.frontPositionPreset || "Left Chest",
-              backPositionPreset: design.backPositionPreset || "Upper Back",
-              printType: design.printType || "Full Colour",
-              frontElements: design.frontElements || [],
-              backElements: design.backElements || [],
-            };
-            setSavedCustomDesign(restored);
-            try {
-              localStorage.setItem(customDesignStorageKey, JSON.stringify(restored));
-            } catch { }
-          } else {
-            setSavedCustomDesign(null);
-          }
-        })
-        .catch(() => {
-          setSavedCustomDesign(null);
-        });
-    } else {
-      setSavedCustomDesign(null);
-    }
-  }, [customDesignStorageKey, product.slug, token, product.id, product.name]);
+  const [inProgressDraft, setInProgressDraft] = useState<StudioDraftSnapshot | null>(null);
+  const [restoredVersion, setRestoredVersion] = useState<number>(0);
+  const [restoredBanner, setRestoredBanner] = useState<boolean>(false);
+  const [isRedirectingAuth, setIsRedirectingAuth] = useState<boolean>(false);
 
   const [flyingParticles, setFlyingParticles] = useState<
     Array<{ id: number; startX: number; startY: number; dx: number; dy: number }>
@@ -312,23 +280,188 @@ export function ProductConfigurator({
   const [logoName, setLogoName] = useState<string | null>(null);
   const [logoPreview, setLogoPreview] = useState<string | null>(null);
 
+  // Restore saved customization draft (guest or authenticated) across page reloads & auth redirects
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlDraftUuid = urlParams.get("draft");
+
+    const restore = async () => {
+      // 1. Try unified backend + IndexedDB draft restoration
+      const restoredDraft = await loadRestorableDraft(
+        product.slug,
+        token,
+        user?.id || null,
+        urlDraftUuid
+      );
+
+      if (cancelled) return;
+
+      if (restoredDraft) {
+        setDraftUuid(restoredDraft.draftUuid);
+
+        if (restoredDraft.colorName) {
+          const matchedColorIdx = product.colors.findIndex(
+            (c) => c.name.toLowerCase() === restoredDraft.colorName.toLowerCase()
+          );
+          if (matchedColorIdx !== -1) {
+            setColorIdx(matchedColorIdx);
+          } else if (
+            typeof restoredDraft.colorIdx === "number" &&
+            restoredDraft.colorIdx >= 0 &&
+            restoredDraft.colorIdx < product.colors.length
+          ) {
+            setColorIdx(restoredDraft.colorIdx);
+          }
+        }
+
+        if (
+          restoredDraft.selectedSizesQty &&
+          Object.keys(restoredDraft.selectedSizesQty).length > 0
+        ) {
+          setQty(restoredDraft.selectedSizesQty);
+        }
+
+        if (restoredDraft.printText) setPrintText(restoredDraft.printText);
+        if (restoredDraft.logoName || restoredDraft.originalLogoName) {
+          setLogoName(restoredDraft.logoName || restoredDraft.originalLogoName || null);
+        }
+        if (restoredDraft.logoPreview || restoredDraft.croppedLogoUrl || restoredDraft.originalLogoUrl) {
+          setLogoPreview(
+            restoredDraft.logoPreview ||
+              restoredDraft.croppedLogoUrl ||
+              restoredDraft.originalLogoUrl ||
+              null
+          );
+        }
+
+        const customResult = draftToCustomDesignResult(restoredDraft);
+        if (customResult) {
+          setSavedCustomDesign(customResult);
+          setRestoredVersion((v) => v + 1);
+          if (urlDraftUuid || restoredDraft.pendingAction) {
+            setRestoredBanner(true);
+            setTimeout(() => setRestoredBanner(false), 6000);
+          }
+        } else if (restoredDraft.originalLogoUrl || restoredDraft.companyName || restoredDraft.customText) {
+          setInProgressDraft({
+            studioStep: restoredDraft.studioStep || (restoredDraft.originalLogoUrl ? "crop" : "upload"),
+            rawUploadedLogo: restoredDraft.originalLogoUrl || null,
+            uploadedLogoName: restoredDraft.originalLogoName || restoredDraft.logoName || "",
+            bgRemovedLogoUrl: restoredDraft.bgRemovedLogoUrl || null,
+            logoColorHex: restoredDraft.logoColorHex || null,
+            croppedLogoUrl: restoredDraft.croppedLogoUrl || null,
+            cropArea: restoredDraft.cropArea || { x: 5, y: 5, width: 90, height: 90 },
+            cropDimensions: restoredDraft.cropDimensions || null,
+            autoRemoveBgInCrop: restoredDraft.autoRemoveBg ?? true,
+            companyNameInput: restoredDraft.companyName || "",
+            additionalTextInput: restoredDraft.customText || "",
+            colorName: restoredDraft.colorName || color.name,
+            colorHex: restoredDraft.colorHex || color.hex,
+            activeSide: restoredDraft.activeSide || "front",
+            frontPreset: restoredDraft.frontPositionPreset || "Left Chest",
+            backPreset: restoredDraft.backPositionPreset || "Upper Back",
+            printType: restoredDraft.printType || "Full Colour",
+            frontElements: restoredDraft.frontElements || [],
+            backElements: restoredDraft.backElements || [],
+          });
+          setRestoredVersion((v) => v + 1);
+        }
+        return;
+      } else if (urlDraftUuid) {
+        setDraftUuid(urlDraftUuid);
+      }
+
+      // 2. Fallback to legacy localStorage keys (guest or user-specific)
+      try {
+        const raw =
+          localStorage.getItem(customDesignStorageKey) ||
+          localStorage.getItem(`teeszone_custom_design_guest_${product.slug}`);
+        if (raw) {
+          const parsed = JSON.parse(raw) as CustomDesignResult;
+          setSavedCustomDesign(parsed);
+          return;
+        }
+      } catch {}
+
+      // 3. Fallback to legacy /custom-designs endpoint when authenticated
+      if (token) {
+        const backendUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4010/api";
+        fetch(`${backendUrl}/custom-designs/${product.slug}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+          .then((res) => res.json())
+          .then((json) => {
+            if (cancelled) return;
+            const design = json?.data?.design;
+            if (design && design.frontPreviewUrl) {
+              const restored: CustomDesignResult = design.customizationData || {
+                draftUuid: design.draftUuid || undefined,
+                productId: design.productId || product.id,
+                productSlug: design.productSlug || product.slug,
+                productName: design.productName || product.name,
+                colorName: design.colorName || "Black",
+                colorHex: design.colorHex || "#1E1E1E",
+                garmentImageFront: design.garmentImageFront || "",
+                garmentImageBack: design.garmentImageBack || "",
+                frontPreviewUrl: design.frontPreviewUrl,
+                backPreviewUrl: design.backPreviewUrl || design.frontPreviewUrl,
+                frontLogoUrl: design.frontLogoUrl || design.logoUrl,
+                backLogoUrl: design.backLogoUrl,
+                originalLogoUrl: design.originalLogoUrl || null,
+                croppedLogoUrl: design.croppedLogoUrl || null,
+                companyName: design.companyName || "",
+                frontPositionPreset: design.frontPositionPreset || "Left Chest",
+                backPositionPreset: design.backPositionPreset || "Upper Back",
+                printType: design.printType || "Full Colour",
+                frontElements: design.frontElements || [],
+                backElements: design.backElements || [],
+              };
+              setSavedCustomDesign(restored);
+            } else {
+              setSavedCustomDesign(null);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) setSavedCustomDesign(null);
+          });
+      } else {
+        setSavedCustomDesign(null);
+      }
+    };
+
+    void restore();
+    return () => {
+      cancelled = true;
+    };
+  }, [customDesignStorageKey, product.slug, token, user?.id, product.id, product.name, product.colors, color.name, color.hex]);
+
   const clearCustomDesign = useCallback(() => {
+    const previousDraftUuid = savedCustomDesign?.draftUuid || draftUuid;
     setSavedCustomDesign(null);
+    setInProgressDraft(null);
     setLogoPreview(null);
     setLogoName(null);
+    setRestoredBanner(false);
+    const nextUuid = generateDraftUuid();
+    setDraftUuid(nextUuid);
     if (typeof window !== "undefined") {
       try {
         localStorage.removeItem(customDesignStorageKey);
-      } catch { }
+        localStorage.removeItem(`teeszone_custom_design_guest_${product.slug}`);
+      } catch {}
     }
+    void clearCustomizationDraftStorage(product.slug, previousDraftUuid, token);
     if (token) {
       const backendUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4010/api";
       fetch(`${backendUrl}/custom-designs/${product.slug}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => { });
+      }).catch(() => {});
     }
-  }, [customDesignStorageKey, product.slug, token]);
+  }, [customDesignStorageKey, draftUuid, product.slug, savedCustomDesign?.draftUuid, token]);
   const [justAdded, setJustAdded] = useState(false);
   const [isDownloadingMockup, setIsDownloadingMockup] = useState(false);
   const [downloadSuccessToast, setDownloadSuccessToast] = useState(false);
@@ -336,19 +469,24 @@ export function ProductConfigurator({
   const handleDownloadMockup = async () => {
     setIsDownloadingMockup(true);
     try {
-      const fallback3D = getPolo3DModel(color.name, color.hex);
-      const frontSrc =
-        savedCustomDesign?.frontPreviewUrl ||
-        fallback3D.front;
-
-      const backSrc =
-        savedCustomDesign?.backPreviewUrl ||
-        fallback3D.back;
+      const isAerosoft = product.slug === "aerosoft-polo-200";
+      const fallback3D = isAerosoft
+        ? getPolo3DModel(color.name, color.hex)
+        : {
+            front: color.image,
+            back: color.backImage || color.image,
+            left: color.leftImage,
+            right: color.rightImage,
+          };
+      const frontSrc = savedCustomDesign?.frontPreviewUrl || fallback3D.front;
+      const backSrc = savedCustomDesign?.backPreviewUrl || fallback3D.back;
 
       await generateAndDownloadBrandedMockup({
         productName: product.name,
         frontImageUrl: frontSrc,
         backImageUrl: backSrc,
+        leftImageUrl: savedCustomDesign?.leftPreviewUrl || fallback3D.left || null,
+        rightImageUrl: savedCustomDesign?.rightPreviewUrl || fallback3D.right || null,
         colorName: savedCustomDesign?.colorName || color.name,
         companyName: savedCustomDesign?.companyName,
       });
@@ -414,7 +552,6 @@ export function ProductConfigurator({
 
   const [activeImageIdx, setActiveImageIdx] = useState(0);
   const [isGalleryHovered, setIsGalleryHovered] = useState(false);
-  const color = product.colors[colorIdx];
   const thumbnailItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   // Compute all available images for auto-scrolling
@@ -425,16 +562,25 @@ export function ProductConfigurator({
       if (savedCustomDesign.backPreviewUrl) {
         customImgs.push(savedCustomDesign.backPreviewUrl);
       }
+      if (savedCustomDesign.leftPreviewUrl) {
+        customImgs.push(savedCustomDesign.leftPreviewUrl);
+      }
+      if (savedCustomDesign.rightPreviewUrl) {
+        customImgs.push(savedCustomDesign.rightPreviewUrl);
+      }
       return customImgs;
     }
 
+    const imgSource = color?.image ? color : fallbackColor;
     const angles = [
-      color.image,
-      color.backImage,
-      color.chestImage,
-      color.detailImage,
-      color.image4,
-      color.image5,
+      imgSource?.image,
+      imgSource?.backImage,
+      imgSource?.leftImage,
+      imgSource?.rightImage,
+      imgSource?.chestImage,
+      imgSource?.detailImage,
+      imgSource?.image4,
+      imgSource?.image5,
     ].filter((img): img is string => typeof img === "string" && img.trim().length > 0);
 
     const uniqueAngles = Array.from(new Set(angles));
@@ -449,8 +595,8 @@ export function ProductConfigurator({
         return uniqueColorImgs;
       }
     }
-    return uniqueAngles.length > 0 ? uniqueAngles : [color.image];
-  }, [color, product.colors, savedCustomDesign]);
+    return uniqueAngles.length > 0 ? uniqueAngles : [imgSource?.image || "/products/polo-black.svg"];
+  }, [color, fallbackColor, product.colors, savedCustomDesign]);
 
   // 3-second auto-scroll interval (pauses when user hovers gallery)
   useEffect(() => {
@@ -574,18 +720,173 @@ export function ProductConfigurator({
     if (!file) return;
     setCustomizationError(null);
     setLogoName(file.name);
-    setLogoPreview((old) => {
-      if (old) URL.revokeObjectURL(old);
-      return URL.createObjectURL(file);
-    });
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      if (typeof ev.target?.result === "string") {
+        setLogoPreview(ev.target.result);
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const clearLogo = () => {
-    if (logoPreview) URL.revokeObjectURL(logoPreview);
     setLogoName(null);
     setLogoPreview(null);
     if (fileRef.current) fileRef.current.value = "";
   };
+
+  const buildAllocatedFivePcs = useCallback((): Record<string, Record<string, number>> => {
+    const currentSizes = productSizes.length > 0 ? productSizes : ["S", "M", "L", "XL", "2XL"];
+    const newSizesQty: Record<string, number> = {};
+    const count = 5;
+    const base = Math.floor(count / currentSizes.length);
+    let rem = count % currentSizes.length;
+    currentSizes.forEach((s) => {
+      let allocated = base;
+      if (rem > 0) {
+        allocated += 1;
+        rem -= 1;
+      }
+      newSizesQty[s] = allocated;
+    });
+    return {
+      ...qty,
+      [color.name]: newSizesQty,
+    };
+  }, [color, productSizes, qty]);
+
+  const buildDraftPayload = useCallback(
+    (
+      overrideStatus?: PersistedCustomizationDraft["status"],
+      pendingAction: "buy_now" | "add_to_cart" | null = null,
+      overrideQty?: Record<string, Record<string, number>>
+    ) => {
+      const activeUuid = savedCustomDesign?.draftUuid || draftUuid || getOrCreateProductDraftUuid(product.slug);
+      return {
+        draftUuid: activeUuid,
+        userId: user?.id || null,
+        productId: product.id,
+        productSlug: product.slug,
+        productName: product.name,
+        productVariantId: color.name,
+        colorIdx,
+        colorName: savedCustomDesign?.colorName || inProgressDraft?.colorName || color.name,
+        colorHex: savedCustomDesign?.colorHex || inProgressDraft?.colorHex || color.hex,
+        selectedSizesQty: overrideQty || qty,
+        printText,
+        logoName: logoName || savedCustomDesign?.originalLogoName || inProgressDraft?.uploadedLogoName || null,
+        logoPreview,
+        originalLogoUrl:
+          savedCustomDesign?.originalLogoUrl ||
+          inProgressDraft?.rawUploadedLogo ||
+          logoPreview ||
+          null,
+        originalLogoName:
+          savedCustomDesign?.originalLogoName ||
+          inProgressDraft?.uploadedLogoName ||
+          logoName ||
+          null,
+        bgRemovedLogoUrl:
+          savedCustomDesign?.bgRemovedLogoUrl ||
+          inProgressDraft?.bgRemovedLogoUrl ||
+          null,
+        logoColorHex:
+          savedCustomDesign?.logoColorHex ??
+          inProgressDraft?.logoColorHex ??
+          null,
+        selectedColorId:
+          savedCustomDesign?.selectedColorId ??
+          inProgressDraft?.selectedColorId ??
+          null,
+        logoAssetId:
+          savedCustomDesign?.logoAssetId ??
+          inProgressDraft?.logoAssetId ??
+          null,
+        logoAssetSecret:
+          savedCustomDesign?.logoAssetSecret ??
+          inProgressDraft?.logoAssetSecret ??
+          null,
+        croppedLogoUrl:
+          savedCustomDesign?.croppedLogoUrl ||
+          savedCustomDesign?.frontLogoUrl ||
+          inProgressDraft?.croppedLogoUrl ||
+          null,
+        cropArea: savedCustomDesign?.cropArea || inProgressDraft?.cropArea || null,
+        cropDimensions:
+          savedCustomDesign?.cropDimensions || inProgressDraft?.cropDimensions || null,
+        autoRemoveBg:
+          savedCustomDesign?.autoRemoveBg ?? inProgressDraft?.autoRemoveBgInCrop ?? true,
+        companyName:
+          savedCustomDesign?.companyName || inProgressDraft?.companyNameInput || "",
+        customText:
+          savedCustomDesign?.customText || inProgressDraft?.additionalTextInput || printText || "",
+        frontPositionPreset:
+          savedCustomDesign?.frontPositionPreset ||
+          inProgressDraft?.frontPreset ||
+          "Left Chest",
+        backPositionPreset:
+          savedCustomDesign?.backPositionPreset ||
+          inProgressDraft?.backPreset ||
+          "Upper Back",
+        printType:
+          savedCustomDesign?.printType || inProgressDraft?.printType || "Full Colour",
+        activeSide:
+          savedCustomDesign?.activeSide || inProgressDraft?.activeSide || "front",
+        frontElements:
+          savedCustomDesign?.frontElements || inProgressDraft?.frontElements || [],
+        backElements:
+          savedCustomDesign?.backElements || inProgressDraft?.backElements || [],
+        leftElements:
+          savedCustomDesign?.leftElements || inProgressDraft?.leftElements || [],
+        rightElements:
+          savedCustomDesign?.rightElements || inProgressDraft?.rightElements || [],
+        tipping: savedCustomDesign?.tipping ?? inProgressDraft?.tipping ?? null,
+        tippingGeometry:
+          savedCustomDesign?.tippingGeometry ?? inProgressDraft?.tippingGeometry ?? null,
+        frontPreviewUrl: savedCustomDesign?.frontPreviewUrl || null,
+        backPreviewUrl: savedCustomDesign?.backPreviewUrl || null,
+        leftPreviewUrl: savedCustomDesign?.leftPreviewUrl || null,
+        rightPreviewUrl: savedCustomDesign?.rightPreviewUrl || null,
+        garmentImageFront: savedCustomDesign?.garmentImageFront || color.image,
+        garmentImageBack: savedCustomDesign?.garmentImageBack || color.backImage || color.image,
+        garmentImageLeft: savedCustomDesign?.garmentImageLeft || undefined,
+        garmentImageRight: savedCustomDesign?.garmentImageRight || undefined,
+        studioStep: inProgressDraft?.studioStep || "studio",
+        studioOpen,
+        pendingAction,
+        status: overrideStatus || (token ? "SAVED" : "GUEST_DRAFT"),
+      } as const;
+    },
+    [
+      color,
+      colorIdx,
+      draftUuid,
+      inProgressDraft,
+      logoName,
+      logoPreview,
+      printText,
+      product.id,
+      product.name,
+      product.slug,
+      qty,
+      savedCustomDesign,
+      studioOpen,
+      token,
+      user?.id,
+    ]
+  );
+
+  // Auto-save customization draft whenever size split, color, or print notes change for an active customization
+  useEffect(() => {
+    const hasCustomization = Boolean(
+      savedCustomDesign || logoPreview || (printText && printText.trim().length > 0)
+    );
+    if (!hasCustomization) return;
+    const timer = setTimeout(() => {
+      void saveCustomizationDraft(buildDraftPayload(), token);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [savedCustomDesign, logoPreview, printText, qty, colorIdx, token, buildDraftPayload]);
 
   const handleQuickPreset = (count: number) => {
     const currentSizes = productSizes.length > 0 ? productSizes : ["S", "M", "L", "XL", "2XL"];
@@ -614,54 +915,94 @@ export function ProductConfigurator({
     });
   };
 
-  const colorsWithQty = Object.keys(colorTotals);
+  const buildCartLines = useCallback(
+    (qtyMap: Record<string, Record<string, number>>, designDraftUuid?: string) => {
+      const lines: Parameters<typeof addItems>[0] = [];
+      const activeDesign = savedCustomDesign
+        ? { ...savedCustomDesign, draftUuid: designDraftUuid || savedCustomDesign.draftUuid }
+        : undefined;
+
+      for (const [cn, sizes] of Object.entries(qtyMap)) {
+        const swatch = product.colors.find((c) => c.name === cn);
+        if (!swatch) continue;
+        for (const s of productSizes) {
+          const n = sizes?.[s] ?? 0;
+          if (n > 0) {
+            lines.push({
+              draftUuid: designDraftUuid || activeDesign?.draftUuid,
+              slug: product.slug,
+              name: activeDesign ? `Customized ${product.name}` : product.name,
+              image: activeDesign?.frontPreviewUrl || swatch.image,
+              colorName: cn,
+              colorHex: swatch.hex,
+              size: s,
+              qty: n,
+              frontPreviewUrl: activeDesign?.frontPreviewUrl,
+              backPreviewUrl: activeDesign?.backPreviewUrl,
+              frontLogoUrl: activeDesign?.frontLogoUrl,
+              backLogoUrl: activeDesign?.backLogoUrl,
+              customDesign: activeDesign,
+            });
+          }
+        }
+      }
+      return lines;
+    },
+    [product.colors, product.name, product.slug, productSizes, savedCustomDesign]
+  );
 
   // branding note (logo filename or print text) goes in as the cart note
-  const handleAddToCart = () => {
-    if (!user) {
-      router.push(`/login?next=${encodeURIComponent(pathname || `/products/${product.slug}`)}`);
+  const handleAddToCart = async () => {
+    const isCustomized = Boolean(
+      savedCustomDesign || logoName || (printText && printText.trim().length > 0)
+    );
+    if (!isCustomized) {
+      setCustomizationError(
+        "Please add your custom logo, design in 3D studio, or specify custom text/embroidery notes. TeesZone accepts only customized apparel orders (blank apparel is not available)."
+      );
+      setCustomizerOpen(true);
       return;
     }
+
+    if (!user) {
+      setIsRedirectingAuth(true);
+      const saved = await saveCustomizationDraft(
+        buildDraftPayload("GUEST_DRAFT", "add_to_cart"),
+        null
+      );
+      const basePathUrl = pathname || `/products/${product.slug}`;
+      const returnUrl = `${basePathUrl}?draft=${encodeURIComponent(saved.draftUuid)}`;
+      router.push(`/login?next=${encodeURIComponent(returnUrl)}`);
+      return;
+    }
+
     if (totalQty < 5) {
       setSizeError("Minimum order quantity is 5 pcs. Please select at least 5 pcs across sizes.");
       setCustomizerOpen(true);
       return;
     }
-    const lines: Parameters<typeof addItems>[0] = [];
-    for (const cn of colorsWithQty) {
-      const swatch = product.colors.find((c) => c.name === cn);
-      if (!swatch) continue;
-      for (const s of productSizes) {
-        const n = qty[cn]?.[s] ?? 0;
-        if (n > 0)
-          lines.push({
-            slug: product.slug,
-            name: savedCustomDesign ? `Customized ${product.name}` : product.name,
-            image: savedCustomDesign?.frontPreviewUrl || swatch.image,
-            colorName: cn,
-            colorHex: swatch.hex,
-            size: s,
-            qty: n,
-            frontPreviewUrl: savedCustomDesign?.frontPreviewUrl,
-            backPreviewUrl: savedCustomDesign?.backPreviewUrl,
-            frontLogoUrl: savedCustomDesign?.frontLogoUrl,
-            backLogoUrl: savedCustomDesign?.backLogoUrl,
-            customDesign: savedCustomDesign || undefined,
-          });
-      }
-    }
+
+    const activeDraft = await saveCustomizationDraft(
+      buildDraftPayload("CART", null),
+      token
+    );
+    const lines = buildCartLines(qty, activeDraft.draftUuid);
     if (lines.length === 0) {
       setCustomizerOpen(true);
       return;
     }
-    const isCustomized = Boolean(savedCustomDesign || logoName || (printText && printText.trim().length > 0));
-    if (!isCustomized) {
-      setCustomizationError("Please add your custom logo, design in 3D studio, or specify custom text/embroidery notes. TeesZone accepts only customized apparel orders (blank apparel is not available).");
-      setCustomizerOpen(true);
-      return;
-    }
+
+    const tippingSummary = (() => {
+      const t = savedCustomDesign?.tipping;
+      if (!t) return "";
+      const bits: string[] = [];
+      if (t.collar?.type !== "none") bits.push(`Collar: ${t.collar.type} (${t.collar.colorHex})`);
+      if (t.leftSleeve?.type !== "none") bits.push(`L.Sleeve: ${t.leftSleeve.type} (${t.leftSleeve.colorHex})`);
+      if (!t.syncBothSleeves && t.rightSleeve?.type !== "none") bits.push(`R.Sleeve: ${t.rightSleeve.type} (${t.rightSleeve.colorHex})`);
+      return bits.length ? ` | Tipping: ${bits.join(", ")}` : "";
+    })();
     const note = savedCustomDesign
-      ? `Customized: ${savedCustomDesign.companyName || product.name} | Front: ${savedCustomDesign.frontPositionPreset} | Back: ${savedCustomDesign.backPositionPreset} | Color: ${savedCustomDesign.colorName}`
+      ? `Customized: ${savedCustomDesign.companyName || product.name} | Front: ${savedCustomDesign.frontPositionPreset} | Back: ${savedCustomDesign.backPositionPreset} | Color: ${savedCustomDesign.colorName}${tippingSummary}`
       : logoName
         ? `Customized — Logo: ${logoName} (will share on WhatsApp)`
         : printText
@@ -672,21 +1013,64 @@ export function ProductConfigurator({
     setCustomizerOpen(false);
   };
 
-  const handleBuyNow = () => {
-    if (!user) {
-      router.push(`/login?next=${encodeURIComponent(pathname || `/products/${product.slug}`)}`);
-      return;
-    }
-    const isCustomized = Boolean(savedCustomDesign || logoName || (printText && printText.trim().length > 0));
+  const handleBuyNow = async () => {
+    const isCustomized = Boolean(
+      savedCustomDesign || logoName || (printText && printText.trim().length > 0)
+    );
     if (!isCustomized) {
-      setCustomizationError("Please add your custom logo, design in 3D studio, or specify custom text/embroidery notes. TeesZone accepts only customized apparel orders (blank apparel is not available).");
+      setCustomizationError(
+        "Please add your custom logo, design in 3D studio, or specify custom text/embroidery notes. TeesZone accepts only customized apparel orders (blank apparel is not available)."
+      );
       setCustomizerOpen(true);
       return;
     }
+
+    const effectiveQty = totalQty < 5 ? buildAllocatedFivePcs() : qty;
     if (totalQty < 5) {
-      handleQuickPreset(5);
+      setQty(effectiveQty);
     }
-    handleAddToCart();
+
+    if (!user) {
+      setIsRedirectingAuth(true);
+      const saved = await saveCustomizationDraft(
+        buildDraftPayload("GUEST_DRAFT", "buy_now", effectiveQty),
+        null
+      );
+      const basePathUrl = pathname || `/products/${product.slug}`;
+      const returnUrl = `${basePathUrl}?draft=${encodeURIComponent(saved.draftUuid)}`;
+      router.push(`/login?next=${encodeURIComponent(returnUrl)}`);
+      return;
+    }
+
+    const activeDraft = await saveCustomizationDraft(
+      buildDraftPayload("CART", null, effectiveQty),
+      token
+    );
+    const lines = buildCartLines(effectiveQty, activeDraft.draftUuid);
+    if (lines.length === 0) {
+      setCustomizerOpen(true);
+      return;
+    }
+
+    const tippingSummary = (() => {
+      const t = savedCustomDesign?.tipping;
+      if (!t) return "";
+      const bits: string[] = [];
+      if (t.collar?.type !== "none") bits.push(`Collar: ${t.collar.type} (${t.collar.colorHex})`);
+      if (t.leftSleeve?.type !== "none") bits.push(`L.Sleeve: ${t.leftSleeve.type} (${t.leftSleeve.colorHex})`);
+      if (!t.syncBothSleeves && t.rightSleeve?.type !== "none") bits.push(`R.Sleeve: ${t.rightSleeve.type} (${t.rightSleeve.colorHex})`);
+      return bits.length ? ` | Tipping: ${bits.join(", ")}` : "";
+    })();
+    const note = savedCustomDesign
+      ? `Customized: ${savedCustomDesign.companyName || product.name} | Front: ${savedCustomDesign.frontPositionPreset} | Back: ${savedCustomDesign.backPositionPreset} | Color: ${savedCustomDesign.colorName}${tippingSummary}`
+      : logoName
+        ? `Customized — Logo: ${logoName} (will share on WhatsApp)`
+        : printText
+          ? `Customized — Print text: "${printText}"`
+          : "Customized Apparel";
+    addItems(lines, note || undefined);
+    setJustAdded(true);
+    setCustomizerOpen(false);
     router.push("/cart");
   };
 
@@ -748,7 +1132,7 @@ export function ProductConfigurator({
         onMouseLeave={() => setIsGalleryHovered(false)}
       >
         {(() => {
-          const currentMainImage = displayImages[activeImageIdx] || color.image;
+          const currentMainImage = displayImages[activeImageIdx] || color?.image || fallbackColor?.image || "/products/polo-black.svg";
           const isSvg = typeof currentMainImage === "string" && currentMainImage.toLowerCase().endsWith(".svg");
 
           return (
@@ -855,7 +1239,7 @@ export function ProductConfigurator({
       <div className="min-w-0 w-full max-w-full">
         <p className="text-[11px] uppercase tracking-wider text-body">TeesZone</p>
         <div className="mt-1 flex items-start justify-between gap-3 sm:gap-4">
-          <h1 className="line-clamp-3 text-base sm:text-lg lg:text-xl font-medium sm:font-semibold leading-snug text-ink">
+          <h1 className="text-base sm:text-lg lg:text-xl font-medium leading-relaxed text-ink break-words">
             {product.name}
           </h1>
           <button
@@ -1024,6 +1408,23 @@ export function ProductConfigurator({
           <strong className="font-bold text-emerald-950">70% COD</strong>
         </div>
 
+        {restoredBanner && savedCustomDesign && (
+          <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900">
+            <span className="flex items-center gap-2">
+              <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+              <span>Your customized design has been restored. Continue editing or proceed to purchase.</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setRestoredBanner(false)}
+              className="text-emerald-700 hover:text-emerald-950 p-0.5"
+              aria-label="Dismiss notification"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
         {/* ======================================================== */}
         {/* YOUR CUSTOMISED DESIGN CARD (Section 11 & Screen 6/7)    */}
         {/* ======================================================== */}
@@ -1067,7 +1468,7 @@ export function ProductConfigurator({
               </div>
             </div>
 
-            {/* Dual Front & Back Previews */}
+            {/* Customized Views Grid (2x2 when side views exist) */}
             <div className="mt-3.5 grid grid-cols-2 gap-3">
               <div className="relative aspect-square rounded-xl bg-white border border-rose-100 p-2 flex flex-col items-center justify-center shadow-xs overflow-hidden">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1092,6 +1493,34 @@ export function ProductConfigurator({
                   Back View
                 </span>
               </div>
+
+              {savedCustomDesign.leftPreviewUrl && (
+                <div className="relative aspect-square rounded-xl bg-white border border-rose-100 p-2 flex flex-col items-center justify-center shadow-xs overflow-hidden">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={savedCustomDesign.leftPreviewUrl}
+                    alt="Customized Left Hand"
+                    className="max-h-full max-w-full object-contain filter drop-shadow-sm"
+                  />
+                  <span className="absolute bottom-1.5 left-2 rounded-md bg-white/95 border border-rose-100 px-2 py-0.5 text-[10px] font-bold text-gray-700 shadow-xs">
+                    Left Hand
+                  </span>
+                </div>
+              )}
+
+              {savedCustomDesign.rightPreviewUrl && (
+                <div className="relative aspect-square rounded-xl bg-white border border-rose-100 p-2 flex flex-col items-center justify-center shadow-xs overflow-hidden">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={savedCustomDesign.rightPreviewUrl}
+                    alt="Customized Right Hand"
+                    className="max-h-full max-w-full object-contain filter drop-shadow-sm"
+                  />
+                  <span className="absolute bottom-1.5 left-2 rounded-md bg-white/95 border border-rose-100 px-2 py-0.5 text-[10px] font-bold text-gray-700 shadow-xs">
+                    Right Hand
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Customization Details Table */}
@@ -1117,6 +1546,35 @@ export function ProductConfigurator({
                 <span className="text-gray-500 font-medium">Total Quantity:</span>
                 <span className="font-bold text-gray-900">{totalQty > 0 ? `${totalQty} pcs` : "5 pcs minimum"}</span>
               </div>
+              {savedCustomDesign.tipping &&
+                (savedCustomDesign.tipping.collar.type !== "none" ||
+                  savedCustomDesign.tipping.leftSleeve.type !== "none" ||
+                  savedCustomDesign.tipping.rightSleeve.type !== "none") && (
+                  <div className="pt-1 border-t border-rose-100/70 space-y-1">
+                    <span className="text-gray-500 font-medium block">Tipping:</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {savedCustomDesign.tipping.collar.type !== "none" && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-gray-800">
+                          <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: savedCustomDesign.tipping.collar.colorHex }} />
+                          Collar {savedCustomDesign.tipping.collar.type}
+                        </span>
+                      )}
+                      {savedCustomDesign.tipping.leftSleeve.type !== "none" && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-gray-800">
+                          <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: savedCustomDesign.tipping.leftSleeve.colorHex }} />
+                          {savedCustomDesign.tipping.syncBothSleeves ? "Both Sleeves" : "L Sleeve"} {savedCustomDesign.tipping.leftSleeve.type}
+                        </span>
+                      )}
+                      {!savedCustomDesign.tipping.syncBothSleeves &&
+                        savedCustomDesign.tipping.rightSleeve.type !== "none" && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-gray-800">
+                            <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: savedCustomDesign.tipping.rightSleeve.colorHex }} />
+                            R Sleeve {savedCustomDesign.tipping.rightSleeve.type}
+                          </span>
+                        )}
+                    </div>
+                  </div>
+                )}
             </div>
 
             {/* Action Buttons: [ Customize Again ] & [ Add to Cart ] & [ Buy Now ] */}
@@ -1142,9 +1600,10 @@ export function ProductConfigurator({
                 <button
                   type="button"
                   onClick={handleBuyNow}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#231F20] hover:bg-black py-2.5 text-xs sm:text-sm font-bold text-white shadow-xs cursor-pointer"
+                  disabled={isRedirectingAuth}
+                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#231F20] hover:bg-black py-2.5 text-xs sm:text-sm font-bold text-white shadow-xs cursor-pointer disabled:opacity-60"
                 >
-                  <span>Buy Now</span>
+                  <span>{isRedirectingAuth ? "Saving..." : "Buy Now"}</span>
                 </button>
               </div>
             </div>
@@ -1427,10 +1886,10 @@ export function ProductConfigurator({
                   <Pencil size={18} className="stroke-[2.5]" />
                 </span>
                 <div>
-                  <h3 className="text-base sm:text-lg font-bold text-ink">
+                  <h3 className="text-base sm:text-lg font-medium text-ink">
                     Customize Logo, Color &amp; Sizes
                   </h3>
-                  <p className="text-xs text-body line-clamp-1">{product.name}</p>
+                  <p className="text-xs text-body leading-relaxed break-words">{product.name}</p>
                 </div>
               </div>
               <button
@@ -1759,27 +2218,224 @@ export function ProductConfigurator({
 
       {/* Advanced T-Shirt Customisation Design Studio (7-Step Complete Studio) */}
       <DesignStudioModal
+        key={`${draftUuid}-${restoredVersion}`}
         isOpen={studioOpen}
         onClose={handleCloseStudio}
         product={product}
         initialColorIdx={colorIdx}
-        initialCustomization={savedCustomDesign}
-        onSaveCustomization={(result) => {
-          setSavedCustomDesign(result);
-          if (result.frontLogoUrl) {
-            setLogoPreview(result.frontLogoUrl);
-            setLogoName(result.companyName || "Custom Logo");
+        initialCustomization={
+          savedCustomDesign ||
+          (inProgressDraft
+            ? {
+                draftUuid,
+                productId: product.id,
+                productSlug: product.slug,
+                productName: product.name,
+                colorName: inProgressDraft.colorName,
+                colorHex: inProgressDraft.colorHex,
+                garmentImageFront: color?.image || fallbackColor?.image || "",
+                garmentImageBack: color?.backImage || fallbackColor?.backImage || color?.image || fallbackColor?.image || "",
+                frontPreviewUrl: "",
+                backPreviewUrl: "",
+                originalLogoUrl: inProgressDraft.rawUploadedLogo,
+                originalLogoName: inProgressDraft.uploadedLogoName,
+                bgRemovedLogoUrl: inProgressDraft.bgRemovedLogoUrl,
+                logoColorHex: inProgressDraft.logoColorHex,
+                croppedLogoUrl: inProgressDraft.croppedLogoUrl,
+                cropArea: inProgressDraft.cropArea,
+                cropDimensions: inProgressDraft.cropDimensions || null,
+                autoRemoveBg: inProgressDraft.autoRemoveBgInCrop,
+                companyName: inProgressDraft.companyNameInput,
+                customText: inProgressDraft.additionalTextInput,
+                activeSide: inProgressDraft.activeSide,
+                frontPositionPreset: inProgressDraft.frontPreset,
+                backPositionPreset: inProgressDraft.backPreset,
+                printType: inProgressDraft.printType,
+                frontElements: inProgressDraft.frontElements,
+                backElements: inProgressDraft.backElements,
+                leftElements: inProgressDraft.leftElements || [],
+                rightElements: inProgressDraft.rightElements || [],
+                tipping: inProgressDraft.tipping || null,
+                tippingGeometry: inProgressDraft.tippingGeometry || null,
+              }
+            : null)
+        }
+        onDraftChange={(snapshot) => {
+          setInProgressDraft(snapshot);
+          const activeUuid = savedCustomDesign?.draftUuid || draftUuid || getOrCreateProductDraftUuid(product.slug);
+          setDraftUuid(activeUuid);
+          void saveCustomizationDraft(
+            {
+              draftUuid: activeUuid,
+              userId: user?.id || null,
+              productId: product.id,
+              productSlug: product.slug,
+              productName: product.name,
+              productVariantId: snapshot.colorName,
+              colorIdx,
+              colorName: snapshot.colorName,
+              colorHex: snapshot.colorHex,
+              selectedSizesQty: qty,
+              printText,
+              logoName: snapshot.uploadedLogoName || logoName,
+              logoPreview: snapshot.croppedLogoUrl || snapshot.rawUploadedLogo || logoPreview,
+              originalLogoUrl: snapshot.rawUploadedLogo,
+              originalLogoName: snapshot.uploadedLogoName,
+              bgRemovedLogoUrl: snapshot.bgRemovedLogoUrl,
+              logoColorHex: snapshot.logoColorHex,
+              selectedColorId: snapshot.selectedColorId ?? null,
+              logoAssetId: snapshot.logoAssetId ?? null,
+              logoAssetSecret: snapshot.logoAssetSecret ?? null,
+              croppedLogoUrl: snapshot.croppedLogoUrl,
+              cropArea: snapshot.cropArea,
+              cropDimensions: snapshot.cropDimensions || null,
+              autoRemoveBg: snapshot.autoRemoveBgInCrop,
+              companyName: snapshot.companyNameInput,
+              customText: snapshot.additionalTextInput,
+              frontPositionPreset: snapshot.frontPreset,
+              backPositionPreset: snapshot.backPreset,
+              printType: snapshot.printType,
+              activeSide: snapshot.activeSide,
+              frontElements: snapshot.frontElements,
+              backElements: snapshot.backElements,
+              leftElements: snapshot.leftElements || [],
+              rightElements: snapshot.rightElements || [],
+              tipping: snapshot.tipping || null,
+              tippingGeometry: snapshot.tippingGeometry || null,
+              frontPreviewUrl: savedCustomDesign?.frontPreviewUrl || null,
+              backPreviewUrl: savedCustomDesign?.backPreviewUrl || null,
+              leftPreviewUrl: savedCustomDesign?.leftPreviewUrl || null,
+              rightPreviewUrl: savedCustomDesign?.rightPreviewUrl || null,
+              garmentImageFront: color?.image || fallbackColor?.image || "",
+              garmentImageBack: color?.backImage || fallbackColor?.backImage || color?.image || fallbackColor?.image || "",
+              studioStep: snapshot.studioStep,
+              studioOpen: true,
+              pendingAction: null,
+              status: token ? "SAVED" : "GUEST_DRAFT",
+            },
+            token
+          );
+        }}
+        onSaveCustomization={async (result) => {
+          const activeUuid =
+            result.draftUuid ||
+            savedCustomDesign?.draftUuid ||
+            draftUuid ||
+            getOrCreateProductDraftUuid(product.slug);
+          setDraftUuid(activeUuid);
+
+          const resultWithUuid: CustomDesignResult = {
+            ...result,
+            draftUuid: activeUuid,
+          };
+
+          setSavedCustomDesign(resultWithUuid);
+          if (resultWithUuid.frontLogoUrl) {
+            setLogoPreview(resultWithUuid.frontLogoUrl);
+            setLogoName(
+              resultWithUuid.originalLogoName ||
+                resultWithUuid.companyName ||
+                "Custom Logo"
+            );
           }
           // Sync color with customizer
-          const colorIndex = product.colors.findIndex((c) => c.name === result.colorName);
+          const colorIndex = product.colors.findIndex(
+            (c) => c.name === resultWithUuid.colorName
+          );
           if (colorIndex !== -1) {
             setColorIdx(colorIndex);
           }
+
+          // Persist to IndexedDB + S3 + MySQL customization_drafts (works for both guest & logged-in users!)
+          const persisted = await saveCustomizationDraft(
+            {
+              draftUuid: activeUuid,
+              userId: user?.id || null,
+              productId: product.id,
+              productSlug: product.slug,
+              productName: product.name,
+              productVariantId: resultWithUuid.colorName,
+              colorIdx: colorIndex !== -1 ? colorIndex : colorIdx,
+              colorName: resultWithUuid.colorName || color.name,
+              colorHex: resultWithUuid.colorHex || color.hex,
+              selectedSizesQty: qty,
+              printText,
+              logoName:
+                resultWithUuid.originalLogoName ||
+                resultWithUuid.companyName ||
+                "Custom Logo",
+              logoPreview:
+                resultWithUuid.croppedLogoUrl ||
+                resultWithUuid.frontLogoUrl ||
+                resultWithUuid.originalLogoUrl ||
+                null,
+              originalLogoUrl: resultWithUuid.originalLogoUrl || null,
+              originalLogoName: resultWithUuid.originalLogoName || null,
+              bgRemovedLogoUrl: resultWithUuid.bgRemovedLogoUrl || null,
+              logoColorHex: resultWithUuid.logoColorHex || null,
+              croppedLogoUrl:
+                resultWithUuid.croppedLogoUrl || resultWithUuid.frontLogoUrl || null,
+              cropArea: resultWithUuid.cropArea || null,
+              cropDimensions: resultWithUuid.cropDimensions || null,
+              autoRemoveBg: resultWithUuid.autoRemoveBg,
+              companyName: resultWithUuid.companyName || "",
+              customText: resultWithUuid.customText || "",
+              selectedColorId: resultWithUuid.selectedColorId ?? null,
+              logoAssetId: resultWithUuid.logoAssetId ?? null,
+              logoAssetSecret: resultWithUuid.logoAssetSecret ?? null,
+              frontPositionPreset: resultWithUuid.frontPositionPreset,
+              backPositionPreset: resultWithUuid.backPositionPreset,
+              printType: resultWithUuid.printType,
+              activeSide: resultWithUuid.activeSide || "front",
+              frontElements: resultWithUuid.frontElements,
+              backElements: resultWithUuid.backElements,
+              leftElements: resultWithUuid.leftElements || [],
+              rightElements: resultWithUuid.rightElements || [],
+              tipping: resultWithUuid.tipping || null,
+              tippingGeometry: resultWithUuid.tippingGeometry || null,
+              frontPreviewUrl: resultWithUuid.frontPreviewUrl,
+              backPreviewUrl: resultWithUuid.backPreviewUrl,
+              leftPreviewUrl: resultWithUuid.leftPreviewUrl || null,
+              rightPreviewUrl: resultWithUuid.rightPreviewUrl || null,
+              garmentImageFront: resultWithUuid.garmentImageFront,
+              garmentImageBack: resultWithUuid.garmentImageBack,
+              garmentImageLeft: resultWithUuid.garmentImageLeft || undefined,
+              garmentImageRight: resultWithUuid.garmentImageRight || undefined,
+              studioStep: "studio",
+              studioOpen: false,
+              pendingAction: null,
+              status: token ? "SAVED" : "GUEST_DRAFT",
+            },
+            token
+          );
+
+          const normalizedResult = draftToCustomDesignResult(persisted) || resultWithUuid;
+          setSavedCustomDesign(normalizedResult);
+
           if (typeof window !== "undefined") {
             try {
-              localStorage.setItem(customDesignStorageKey, JSON.stringify(result));
-            } catch { }
+              localStorage.setItem(
+                customDesignStorageKey,
+                JSON.stringify({
+                  ...normalizedResult,
+                  // Strip large base64 strings from localStorage so quota never overflows
+                  frontPreviewUrl: normalizedResult.frontPreviewUrl?.startsWith("data:")
+                    ? ""
+                    : normalizedResult.frontPreviewUrl,
+                  backPreviewUrl: normalizedResult.backPreviewUrl?.startsWith("data:")
+                    ? ""
+                    : normalizedResult.backPreviewUrl,
+                  leftPreviewUrl: normalizedResult.leftPreviewUrl?.startsWith("data:")
+                    ? ""
+                    : normalizedResult.leftPreviewUrl,
+                  rightPreviewUrl: normalizedResult.rightPreviewUrl?.startsWith("data:")
+                    ? ""
+                    : normalizedResult.rightPreviewUrl,
+                })
+              );
+            } catch {}
           }
+
           if (token) {
             const backendUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4010/api";
             fetch(`${backendUrl}/custom-designs`, {
@@ -1789,28 +2445,34 @@ export function ProductConfigurator({
                 Authorization: `Bearer ${token}`,
               },
               body: JSON.stringify({
+                draftUuid: activeUuid,
                 productId: product.id,
                 productSlug: product.slug,
                 productName: product.name,
-                colorName: result.colorName || color.name,
-                colorHex: result.colorHex || color.hex,
-                companyName: result.companyName,
-                logoUrl: result.frontLogoUrl || result.backLogoUrl,
-                logoName: result.companyName || "Custom Design",
-                frontLogoUrl: result.frontLogoUrl,
-                backLogoUrl: result.backLogoUrl,
-                frontPreviewUrl: result.frontPreviewUrl,
-                backPreviewUrl: result.backPreviewUrl,
-                frontPositionPreset: result.frontPositionPreset,
-                backPositionPreset: result.backPositionPreset,
-                printLocation: `${result.frontPositionPreset} + ${result.backPositionPreset}`,
-                printType: result.printType,
-                frontElements: result.frontElements,
-                backElements: result.backElements,
-                customizationData: result,
-                embroideryNotes: result.companyName || null,
+                colorName: normalizedResult.colorName || color.name,
+                colorHex: normalizedResult.colorHex || color.hex,
+                companyName: normalizedResult.companyName,
+                logoUrl: normalizedResult.frontLogoUrl || normalizedResult.backLogoUrl,
+                logoName:
+                  normalizedResult.originalLogoName ||
+                  normalizedResult.companyName ||
+                  "Custom Design",
+                originalLogoUrl: normalizedResult.originalLogoUrl,
+                croppedLogoUrl: normalizedResult.croppedLogoUrl,
+                frontLogoUrl: normalizedResult.frontLogoUrl,
+                backLogoUrl: normalizedResult.backLogoUrl,
+                frontPreviewUrl: normalizedResult.frontPreviewUrl,
+                backPreviewUrl: normalizedResult.backPreviewUrl,
+                frontPositionPreset: normalizedResult.frontPositionPreset,
+                backPositionPreset: normalizedResult.backPositionPreset,
+                printLocation: `${normalizedResult.frontPositionPreset} + ${normalizedResult.backPositionPreset}`,
+                printType: normalizedResult.printType,
+                frontElements: normalizedResult.frontElements,
+                backElements: normalizedResult.backElements,
+                customizationData: normalizedResult,
+                embroideryNotes: normalizedResult.companyName || null,
               }),
-            }).catch(() => { });
+            }).catch(() => {});
           }
 
           logCustomerActivity({
@@ -1818,10 +2480,11 @@ export function ProductConfigurator({
             productId: product.slug,
             productName: product.name,
             details: {
-              color: result.colorName || color.name,
-              company: result.companyName,
-              hasFrontLogo: Boolean(result.frontLogoUrl),
-              hasBackLogo: Boolean(result.backLogoUrl),
+              draftUuid: activeUuid,
+              color: normalizedResult.colorName || color.name,
+              company: normalizedResult.companyName,
+              hasFrontLogo: Boolean(normalizedResult.frontLogoUrl),
+              hasBackLogo: Boolean(normalizedResult.backLogoUrl),
             },
           });
         }}

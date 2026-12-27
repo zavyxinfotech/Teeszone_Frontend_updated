@@ -421,8 +421,8 @@ export function BrandDesignerModal({
               <Image
                 src={assetUrl("/logo.webp")}
                 alt="TeesZone — elevate your style with custom tees"
-                width={150}
-                height={30}
+                width={168}
+                height={33}
                 className="h-7 sm:h-8 w-auto object-contain"
                 priority
               />
@@ -439,7 +439,7 @@ export function BrandDesignerModal({
               <div className="lg:col-span-4 flex flex-col">
                 <h2
                   id="brand-designer-title"
-                  className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#80011F]"
+                  className="text-xl sm:text-2xl font-medium tracking-tight text-[#80011F]"
                 >
                   Upload &amp; Crop Logo
                 </h2>

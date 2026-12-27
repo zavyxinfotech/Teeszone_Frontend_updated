@@ -28,8 +28,10 @@ export async function generateMetadata({
   const product = await getProduct(slug);
   if (!product) return {};
   return {
-    title: product.name,
-    description: `${product.name} — ${product.fabric}, ${product.gsm} GSM. Bulk pricing from ₹${product.price}/pc (${offPct(product)}% off MRP) with custom printing or embroidery. Factory-direct from Tiruppur.`,
+    title: product.seoTitle || product.name,
+    description:
+      product.seoDescription ||
+      `${product.name} — ${product.fabric}, ${product.gsm} GSM. Bulk pricing from ₹${product.price}/pc (${offPct(product)}% off MRP) with custom printing or embroidery. Factory-direct from Tiruppur.`,
   };
 }
 

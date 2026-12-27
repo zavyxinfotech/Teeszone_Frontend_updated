@@ -16,9 +16,10 @@ import { logCustomerActivity } from "@/lib/activity";
 const CLIENT_API_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4010/api";
 
-// one line = product + color + size
+// one line = product + color + size (+ optional draftUuid so distinct customizations stay independent)
 export interface CartItem {
-  key: string; // `${slug}|${color}|${size}`
+  key: string; // `${slug}|${color}|${size}` or `${slug}|${color}|${size}|${draftUuid}`
+  draftUuid?: string;
   slug: string;
   name: string;
   image: string;
@@ -187,10 +188,13 @@ export function CartProvider({ children }: { children: ReactNode }) {
       setItems((prev) => {
         const next = [...prev];
         for (const item of newItems) {
-          const key = `${item.slug}|${item.colorName}|${item.size}`;
+          const designId = item.draftUuid || item.customDesign?.draftUuid || "";
+          const key = designId
+            ? `${item.slug}|${item.colorName}|${item.size}|${designId}`
+            : `${item.slug}|${item.colorName}|${item.size}`;
           const existing = next.find((i) => i.key === key);
           if (existing) existing.qty = Math.min(9999, existing.qty + item.qty);
-          else next.push({ ...item, key });
+          else next.push({ ...item, draftUuid: designId || item.draftUuid, key });
 
           // Log customer activity for administrators
           logCustomerActivity({

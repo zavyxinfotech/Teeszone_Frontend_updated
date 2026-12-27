@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+  <rect width="1000" height="1000" fill="#F9FAFB" />
+  <rect x="60" y="60" width="880" height="880" rx="36" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="4" stroke-dasharray="16 12" />
+  <path d="M350 220 L420 200 Q500 265 580 200 L650 220 L800 320 L740 460 L670 430 L670 770 L330 770 L330 430 L260 460 L200 320 Z" fill="#F3F4F6" stroke="#9CA3AF" stroke-width="6" stroke-linejoin="round" />
+  <text x="500" y="510" text-anchor="middle" font-family="Arial, sans-serif" font-size="38" font-weight="600" fill="#374151">ECO BLEND (DRAFT)</text>
+  <text x="500" y="560" text-anchor="middle" font-family="Arial, sans-serif" font-size="22" fill="#6B7280">Upload product images in Admin -> Products</text>
+</svg>

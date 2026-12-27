@@ -128,7 +128,9 @@ function fixImageUrl(url: string | undefined): string {
 
 function fixProduct(p: Product): Product {
   const rawName = p.name || "";
-  const name = rawName.startsWith("Customized ") ? rawName : `Customized ${rawName}`;
+  const preserveExactName = Boolean(p.seoTitle) || rawName.startsWith("Men's Polo Half Sleeve T-Shirt");
+  const name =
+    preserveExactName || rawName.startsWith("Customized ") ? rawName : `Customized ${rawName}`;
 
   let price = p.price;
   let mrp = p.mrp;
@@ -164,6 +166,8 @@ function fixProduct(p: Product): Product {
       ...c,
       image: fixImageUrl(c.image),
       backImage: c.backImage ? fixImageUrl(c.backImage) : undefined,
+      leftImage: c.leftImage ? fixImageUrl(c.leftImage) : undefined,
+      rightImage: c.rightImage ? fixImageUrl(c.rightImage) : undefined,
       chestImage: c.chestImage ? fixImageUrl(c.chestImage) : undefined,
       detailImage: c.detailImage ? fixImageUrl(c.detailImage) : undefined,
       image4: c.image4 ? fixImageUrl(c.image4) : undefined,
