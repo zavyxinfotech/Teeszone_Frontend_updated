@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { getProducts } from "@/lib/api";
+import { getCollections, getProducts } from "@/lib/api";
 import { ProductCard } from "@/components/product/ProductCard";
 import { Reveal } from "@/components/ui/Reveal";
 
@@ -114,7 +114,7 @@ export default async function ProductsPage({
   const searchQuery = (sp?.search ?? sp?.q)?.trim() || "";
   const colorFilter = sp?.color?.trim() || "";
   const sizeFilter = sp?.size?.trim() || "";
-  const [allProducts] = await Promise.all([getProducts()]);
+  const [allProducts, allCollections] = await Promise.all([getProducts(), getCollections()]);
 
   let pageTitle = "All Products";
   let pageDesc = "The full TeesZone range. Every piece ships with your branding — printed or embroidered in-house.";
@@ -129,7 +129,20 @@ export default async function ProductsPage({
         .map((s) => allProducts.find((p) => p.slug === s || p.id === s))
         .filter((p): p is (typeof allProducts)[number] => Boolean(p));
       const seen = new Set(curated.map((p) => p.id));
-      const matchedSet = new Set(matched.slugs);
+      const dynamicGroupSlugs = new Set(
+        allCollections
+          .filter((c) => {
+            if (category === "polo-t-shirts" || category === "polo") {
+              return c.group.toLowerCase() === "polo t-shirts" && c.segment === "men";
+            }
+            if (category === "men" || category === "women" || category === "kids" || category === "hoodies") {
+              return c.segment === category;
+            }
+            return c.slug === category || c.group.toLowerCase().replace(/\s+/g, "-") === category;
+          })
+          .map((c) => c.slug)
+      );
+      const matchedSet = new Set([...matched.slugs, ...dynamicGroupSlugs]);
       const extras = allProducts.filter((p) => {
         if (seen.has(p.id)) return false;
         if (p.collections.some((c) => matchedSet.has(c))) return true;

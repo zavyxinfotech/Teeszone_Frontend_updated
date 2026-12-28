@@ -12,7 +12,7 @@ import { Check } from "lucide-react";
 import { site } from "@/lib/site";
 import { Reveal } from "@/components/ui/Reveal";
 
-export const revalidate = 300;
+export const revalidate = 0;
 
 export async function generateStaticParams() {
   const products = await getProducts();
