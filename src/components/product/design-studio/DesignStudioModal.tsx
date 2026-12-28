@@ -28,6 +28,7 @@ import {
   RotateCcw,
   RotateCw,
   Scan,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -70,6 +71,15 @@ import { generateAndDownloadBrandedMockup } from "@/lib/mockupDownload";
 import { logCustomerActivity } from "@/lib/activity";
 import { assetUrl } from "@/lib/site";
 import type { CropDimensions } from "@/lib/customizationPersistence";
+import {
+  STATIC_FONT_LIBRARY,
+  fetchActiveFonts,
+  loadFontsOnDemand,
+  ensureFontLoaded,
+  getFontCssStack,
+  type CustomizationFontOption,
+  type FontCategory,
+} from "@/lib/fontLoader";
 
 export interface StudioElement {
   id: string;
@@ -212,6 +222,7 @@ interface DesignStudioModalProps {
   onClose: () => void;
   product: Product;
   initialColorIdx?: number;
+  totalQuantity?: number;
   onSaveCustomization: (result: CustomDesignResult) => void;
   initialCustomization?: CustomDesignResult | null;
   onDraftChange?: (snapshot: StudioDraftSnapshot) => void;
@@ -219,13 +230,13 @@ interface DesignStudioModalProps {
 
 type StudioStep = "upload" | "crop" | "loading" | "studio";
 
-const AVAILABLE_FONTS = [
-  { name: "Poppins", label: "Poppins (Modern Sans)" },
-  { name: "Montserrat", label: "Montserrat (Clean Bold)" },
-  { name: "Arial", label: "Arial (Standard)" },
-  { name: "Roboto", label: "Roboto (Geometric)" },
-  { name: "Oswald", label: "Oswald (Condensed)" },
-  { name: "Playfair Display", label: "Playfair (Classic Serif)" },
+const FONT_FILTER_CATEGORIES: Array<"All" | FontCategory> = [
+  "All",
+  "Sans-serif",
+  "Serif",
+  "Display",
+  "Script",
+  "Monospace",
 ];
 
 const TEXT_COLOR_PALETTE = [
@@ -363,16 +374,19 @@ export function DesignStudioModal({
   onClose,
   product,
   initialColorIdx = 0,
+  totalQuantity = 0,
   onSaveCustomization,
   initialCustomization,
   onDraftChange,
 }: DesignStudioModalProps) {
   const { token } = useAuth();
   const initialDraftUuid = initialCustomization?.draftUuid || null;
-  const isAerosoftPolo = product.slug === "aerosoft-polo-200";
 
   const [dynamicTshirtColors, setDynamicTshirtColors] = useState<ProductColor[] | null>(null);
   const [publicTippingMeta, setPublicTippingMeta] = useState<PublicTippingConfigPayload | null>(null);
+  const [fontLibrary, setFontLibrary] = useState<CustomizationFontOption[]>(STATIC_FONT_LIBRARY);
+  const [fontCategoryFilter, setFontCategoryFilter] = useState<"All" | FontCategory>("All");
+  const [fontSearchQuery, setFontSearchQuery] = useState<string>("");
   const [tippingConfig, setTippingConfig] = useState<CustomerTippingConfig>(
     () => initialCustomization?.tipping || createDefaultTippingConfig()
   );
@@ -418,11 +432,41 @@ export function DesignStudioModal({
   const logoUploadEnabled = productLogoConfig ? productLogoConfig.logo_enabled : true;
   const bgRemovalEnabled = productLogoConfig ? productLogoConfig.bg_removal_enabled : true;
   const cropEnabled = productLogoConfig ? productLogoConfig.crop_enabled : true;
-  const embroideryEnabled = productLogoConfig ? productLogoConfig.embroidery_enabled : true;
-  const printingEnabled = productLogoConfig ? productLogoConfig.printing_enabled : true;
+  const embroideryGloballyEnabled = publicTippingMeta?.global?.embroidery_enabled ?? true;
+  const embroideryEnabled =
+    embroideryGloballyEnabled && (productLogoConfig ? productLogoConfig.embroidery_enabled : true);
+  const effectiveEmbroideryThreshold =
+    publicTippingMeta?.productConfig?.embroidery_min_qty_override !== null &&
+    publicTippingMeta?.productConfig?.embroidery_min_qty_override !== undefined
+      ? Number(publicTippingMeta.productConfig.embroidery_min_qty_override)
+      : Number(publicTippingMeta?.global?.embroidery_min_qty ?? 100);
+  const embroideryEligibleByQty =
+    embroideryEnabled && totalQuantity > effectiveEmbroideryThreshold;
+  const sharedMockupConfig = publicTippingMeta?.global?.shared_mockup_config || null;
+  const productMockupOverride = publicTippingMeta?.productConfig?.mockup_override_config || null;
+  const useSharedModelSet =
+    productMockupOverride?.use_override
+      ? false
+      : sharedMockupConfig?.use_shared_model_set ?? true;
+
+  // Fetch active customization fonts once studio opens
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    fetchActiveFonts()
+      .then((fonts) => {
+        if (active && fonts.length > 0) {
+          setFontLibrary(fonts);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
 
   useEffect(() => {
-    if (!isOpen || !isAerosoftPolo) return;
+    if (!isOpen) return;
     let active = true;
     fetchActiveTshirtColors()
       .then((rows) => {
@@ -448,21 +492,48 @@ export function DesignStudioModal({
     return () => {
       active = false;
     };
-  }, [isOpen, isAerosoftPolo]);
+  }, [isOpen]);
 
+  // All customizable products share the same curated AeroSoft model image set inside the editor unless a product override is active
   const availableColors: ProductColor[] = useMemo(() => {
-    if (isAerosoftPolo) {
-      return dynamicTshirtColors && dynamicTshirtColors.length > 0
+    const sharedSet =
+      dynamicTshirtColors && dynamicTshirtColors.length > 0
         ? dynamicTshirtColors
         : SPREADSHEET_3D_COLORS;
+
+    if (productMockupOverride?.use_override) {
+      const ovFront = productMockupOverride.front_model_url
+        ? resolveApiMediaUrl(productMockupOverride.front_model_url)
+        : undefined;
+      const ovBack = productMockupOverride.back_model_url
+        ? resolveApiMediaUrl(productMockupOverride.back_model_url)
+        : undefined;
+      const ovLeft = productMockupOverride.left_model_url
+        ? resolveApiMediaUrl(productMockupOverride.left_model_url)
+        : undefined;
+      const ovRight = productMockupOverride.right_model_url
+        ? resolveApiMediaUrl(productMockupOverride.right_model_url)
+        : undefined;
+      const baseList =
+        product.colors && product.colors.length > 0 ? product.colors : sharedSet;
+      return baseList.map((c) => ({
+        ...c,
+        image: ovFront || c.image,
+        backImage: ovBack || c.backImage || ovFront || c.image,
+        leftImage: ovLeft || c.leftImage,
+        rightImage: ovRight || c.rightImage,
+      }));
     }
+
+    if (useSharedModelSet) {
+      return sharedSet;
+    }
+
     if (product.colors && product.colors.length > 0) {
       return product.colors;
     }
-    return dynamicTshirtColors && dynamicTshirtColors.length > 0
-      ? dynamicTshirtColors
-      : SPREADSHEET_3D_COLORS;
-  }, [isAerosoftPolo, dynamicTshirtColors, product.colors]);
+    return sharedSet;
+  }, [dynamicTshirtColors, product.colors, productMockupOverride, useSharedModelSet]);
 
   // Step state
   const [currentStep, setCurrentStep] = useState<StudioStep>(() => {
@@ -475,26 +546,53 @@ export function DesignStudioModal({
     return "upload";
   });
 
-  // Selected Garment Color
+  // Selected Garment Color (matches exact name, partial/alias, or closest RGB distance against shared model set)
   const [selectedColorIdx, setSelectedColorIdx] = useState<number>(() => {
-    if (initialCustomization?.colorName) {
-      const matchIdx = availableColors.findIndex(
-        (c) => c.name.toLowerCase() === initialCustomization.colorName.toLowerCase()
+    const matchFromList = (targetName?: string, targetHex?: string): number => {
+      const n = (targetName || "").toLowerCase().trim();
+      const h = (targetHex || "").toLowerCase().trim();
+      const byExact = availableColors.findIndex(
+        (c) =>
+          (n && c.name.toLowerCase() === n) ||
+          (h && c.hex.toLowerCase() === h) ||
+          (n.length > 2 && (n.includes(c.name.toLowerCase()) || c.name.toLowerCase().includes(n)))
       );
-      if (matchIdx !== -1) return matchIdx;
+      if (byExact !== -1) return byExact;
+
+      if (h.startsWith("#") && h.length === 7) {
+        const parseHex = (s: string) => [
+          parseInt(s.slice(1, 3), 16) || 0,
+          parseInt(s.slice(3, 5), 16) || 0,
+          parseInt(s.slice(5, 7), 16) || 0,
+        ];
+        const [tr, tg, tb] = parseHex(h);
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        availableColors.forEach((c, idx) => {
+          if (!c.hex.startsWith("#") || c.hex.length !== 7) return;
+          const [cr, cg, cb] = parseHex(c.hex);
+          const dist = (tr - cr) ** 2 + (tg - cg) ** 2 + (tb - cb) ** 2;
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        });
+        if (bestIdx !== -1) return bestIdx;
+      }
+      return -1;
+    };
+
+    if (initialCustomization?.colorName) {
+      const idx = matchFromList(initialCustomization.colorName, initialCustomization.colorHex);
+      if (idx !== -1) return idx;
     }
     const selectedProdColor = product.colors?.[initialColorIdx ?? 0];
     if (selectedProdColor) {
-      const matchIdx = availableColors.findIndex(
-        (c) =>
-          c.name.toLowerCase() === selectedProdColor.name.toLowerCase() ||
-          c.hex.toLowerCase() === selectedProdColor.hex.toLowerCase() ||
-          selectedProdColor.name.toLowerCase().includes(c.name.toLowerCase()) ||
-          c.name.toLowerCase().includes(selectedProdColor.name.toLowerCase())
-      );
-      if (matchIdx !== -1) return matchIdx;
+      const idx = matchFromList(selectedProdColor.name, selectedProdColor.hex);
+      if (idx !== -1) return idx;
     }
-    return 0;
+    const blackFallback = availableColors.findIndex((c) => c.name.toLowerCase() === "black");
+    return blackFallback !== -1 ? blackFallback : 0;
   });
   const activeColor: ProductColor = availableColors[selectedColorIdx] || availableColors[0];
 
@@ -572,7 +670,10 @@ export function DesignStudioModal({
   const [isProcessingBg, setIsProcessingBg] = useState(false);
 
   const bgAbortRef = useRef<AbortController | null>(null);
+  const bgRemovePromiseRef = useRef<Promise<string | null> | null>(null);
   const logoUploadPromiseRef = useRef<Promise<{ id: number; guest_secret?: string | null } | null> | null>(null);
+  const [instantCropBlobUrl, setInstantCropBlobUrl] = useState<string | null>(null);
+  const instantCropBlobRef = useRef<string | null>(null);
   const colorDropdownRef = useRef<HTMLDivElement | null>(null);
   const mobileColorDropdownRef = useRef<HTMLDivElement | null>(null);
 
@@ -671,15 +772,39 @@ export function DesignStudioModal({
     initialCustomization?.printType === "Embroidery" ? "Embroidery" : "Printing"
   );
   const enabledLogoPrintTypes: Array<"Embroidery" | "Printing"> = useMemo(() => {
-    const opts: Array<"Embroidery" | "Printing"> = [];
-    if (embroideryEnabled) opts.push("Embroidery");
-    if (printingEnabled) opts.push("Printing");
-    return opts.length > 0 ? opts : ["Embroidery", "Printing"];
-  }, [embroideryEnabled, printingEnabled]);
+    // Dynamic Print Type Rule: Embroidery appears ONLY when selected quantity exceeds configured threshold
+    return embroideryEligibleByQty ? ["Embroidery"] : [];
+  }, [embroideryEligibleByQty]);
   const selectedLogoPrintTypeFallback = useCallback((): "Embroidery" | "Printing" => {
-    if (enabledLogoPrintTypes.includes(printType)) return printType;
-    return enabledLogoPrintTypes[0];
-  }, [enabledLogoPrintTypes, printType]);
+    return embroideryEligibleByQty ? "Embroidery" : "Printing";
+  }, [embroideryEligibleByQty]);
+
+  // Auto-clear Embroidery selection asynchronously whenever quantity drops to or below threshold
+  useEffect(() => {
+    if (embroideryEligibleByQty) return;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      if (printType === "Embroidery") {
+        setPrintType("Printing");
+      }
+      const stripEmb = (list: StudioElement[]) =>
+        list.some((el) => el.type === "logo" && el.printType === "Embroidery")
+          ? list.map((el) =>
+              el.type === "logo" && el.printType === "Embroidery"
+                ? { ...el, printType: "Printing" as const }
+                : el
+            )
+          : list;
+      setFrontElements(stripEmb);
+      setBackElements(stripEmb);
+      setLeftElements(stripEmb);
+      setRightElements(stripEmb);
+    });
+    return () => {
+      active = false;
+    };
+  }, [embroideryEligibleByQty, printType]);
 
   // Undo / Redo History across all 4 views
   const [history, setHistory] = useState<
@@ -737,33 +862,59 @@ export function DesignStudioModal({
     [availableColors]
   );
 
-  // Determine Garment Images (Strict product isolation: AeroSoft uses 3D 4-view models; custom products keep their own images)
+  // Determine Garment Images (Shared AeroSoft model set across all customizable products unless overridden)
   const frontGarmentImage = useMemo(() => {
+    if (productMockupOverride?.use_override && productMockupOverride.front_model_url) {
+      return resolveApiMediaUrl(productMockupOverride.front_model_url);
+    }
     if (activeColor?.image) return activeColor.image;
-    if (isAerosoftPolo) return getPolo3DModel(activeColor?.name, activeColor?.hex).front;
+    const sharedModel = getPolo3DModel(activeColor?.name, activeColor?.hex);
+    if (sharedModel.front) return sharedModel.front;
+    if (sharedMockupConfig?.front_model_url) {
+      return resolveApiMediaUrl(sharedMockupConfig.front_model_url);
+    }
     return fallbackProductColor?.image || "";
-  }, [activeColor, fallbackProductColor, isAerosoftPolo]);
+  }, [activeColor, fallbackProductColor, productMockupOverride, sharedMockupConfig]);
 
   const backGarmentImage = useMemo(() => {
+    if (productMockupOverride?.use_override && productMockupOverride.back_model_url) {
+      return resolveApiMediaUrl(productMockupOverride.back_model_url);
+    }
     if (activeColor?.backImage) return activeColor.backImage;
     if (activeColor?.image) return activeColor.image;
-    if (isAerosoftPolo) return getPolo3DModel(activeColor?.name, activeColor?.hex).back;
+    const sharedModel = getPolo3DModel(activeColor?.name, activeColor?.hex);
+    if (sharedModel.back) return sharedModel.back;
+    if (sharedMockupConfig?.back_model_url) {
+      return resolveApiMediaUrl(sharedMockupConfig.back_model_url);
+    }
     return fallbackProductColor?.backImage || fallbackProductColor?.image || "";
-  }, [activeColor, fallbackProductColor, isAerosoftPolo]);
+  }, [activeColor, fallbackProductColor, productMockupOverride, sharedMockupConfig]);
 
   const leftGarmentImage = useMemo(() => {
+    if (productMockupOverride?.use_override && productMockupOverride.left_model_url) {
+      return resolveApiMediaUrl(productMockupOverride.left_model_url);
+    }
     if (activeColor?.leftImage) return activeColor.leftImage;
-    if (isAerosoftPolo) return getPolo3DModel(activeColor?.name, activeColor?.hex).left || null;
-    if (!activeColor?.image && fallbackProductColor?.leftImage) return fallbackProductColor.leftImage;
+    const sharedModel = getPolo3DModel(activeColor?.name, activeColor?.hex);
+    if (sharedModel.left) return sharedModel.left;
+    if (sharedMockupConfig?.left_model_url && useSharedModelSet) {
+      return resolveApiMediaUrl(sharedMockupConfig.left_model_url);
+    }
     return null;
-  }, [activeColor, fallbackProductColor, isAerosoftPolo]);
+  }, [activeColor, productMockupOverride, sharedMockupConfig, useSharedModelSet]);
 
   const rightGarmentImage = useMemo(() => {
+    if (productMockupOverride?.use_override && productMockupOverride.right_model_url) {
+      return resolveApiMediaUrl(productMockupOverride.right_model_url);
+    }
     if (activeColor?.rightImage) return activeColor.rightImage;
-    if (isAerosoftPolo) return getPolo3DModel(activeColor?.name, activeColor?.hex).right || null;
-    if (!activeColor?.image && fallbackProductColor?.rightImage) return fallbackProductColor.rightImage;
+    const sharedModel = getPolo3DModel(activeColor?.name, activeColor?.hex);
+    if (sharedModel.right) return sharedModel.right;
+    if (sharedMockupConfig?.right_model_url && useSharedModelSet) {
+      return resolveApiMediaUrl(sharedMockupConfig.right_model_url);
+    }
     return null;
-  }, [activeColor, fallbackProductColor, isAerosoftPolo]);
+  }, [activeColor, productMockupOverride, sharedMockupConfig, useSharedModelSet]);
 
   // Preload/lazy-cache non-selected view images cleanly whenever active color changes
   useEffect(() => {
@@ -843,14 +994,15 @@ export function DesignStudioModal({
     }
   };
 
-  // Base image in Crop step = AI background-removed version (if enabled & ready) else original uploaded image
+  // Base image in Crop step = AI background-removed version (if enabled & ready) else instant preview / original image
   const cropBaseLogoUrl = useMemo(() => {
-    if (!rawUploadedLogo) return null;
+    const fallbackSrc = rawUploadedLogo || instantCropBlobUrl;
+    if (!fallbackSrc) return null;
     if (autoRemoveBgInCrop && bgRemovedLogo && bgRemovedSourceRef === rawUploadedLogo) {
       return bgRemovedLogo;
     }
-    return rawUploadedLogo;
-  }, [rawUploadedLogo, autoRemoveBgInCrop, bgRemovedLogo, bgRemovedSourceRef]);
+    return instantCropBlobUrl || fallbackSrc;
+  }, [rawUploadedLogo, instantCropBlobUrl, autoRemoveBgInCrop, bgRemovedLogo, bgRemovedSourceRef]);
 
   // Active image displayed inside Crop preview & passed into Crop & Use
   const activeCropPreviewUrl = useMemo(() => {
@@ -923,7 +1075,7 @@ export function DesignStudioModal({
     return () => window.removeEventListener("pointerdown", onPointerDown);
   }, [colorDropdownOpen]);
 
-  // Run AI background removal for a given source image, caching result to prevent duplicate calls
+  // Run AI background removal in parallel without blocking S3 upload or crop UI handles
   const triggerAiBackgroundRemoval = useCallback(
     async (sourceUrl: string, fileName?: string) => {
       if (!sourceUrl) return null;
@@ -939,46 +1091,40 @@ export function DesignStudioModal({
 
       setIsProcessingBg(true);
       setBgRemovalError(null);
-      try {
-        let activeAssetId = logoAssetId;
-        let activeAssetSecret = logoAssetSecret;
-        if (!activeAssetId && logoUploadPromiseRef.current) {
-          const uploadedMeta = await logoUploadPromiseRef.current.catch(() => null);
-          if (uploadedMeta?.id) {
-            activeAssetId = uploadedMeta.id;
-            activeAssetSecret = uploadedMeta.guest_secret || activeAssetSecret;
+      const task = (async () => {
+        try {
+          const res = await removeBackgroundAI(sourceUrl, {
+            fileName: fileName || uploadedLogoName || "logo.png",
+            signal: controller.signal,
+            logoAssetId,
+            guestSecret: logoAssetSecret,
+            token,
+            draftUuid: initialDraftUuid,
+          });
+          if (controller.signal.aborted) return null;
+          setBgRemovedLogo(res.imageDataUrl);
+          setBgRemovedSourceRef(sourceUrl);
+          return res.imageDataUrl;
+        } catch (err) {
+          if (controller.signal.aborted) return null;
+          const msg =
+            err instanceof Error
+              ? err.message
+              : "AI background removal failed. Restored original image.";
+          setBgRemovalError(msg);
+          setAutoRemoveBgInCrop(false);
+          showFeedback(msg, "error");
+          return null;
+        } finally {
+          if (bgAbortRef.current === controller) {
+            bgAbortRef.current = null;
+            bgRemovePromiseRef.current = null;
+            setIsProcessingBg(false);
           }
         }
-        if (controller.signal.aborted) return null;
-
-        const res = await removeBackgroundAI(sourceUrl, {
-          fileName: fileName || uploadedLogoName || "logo.png",
-          signal: controller.signal,
-          logoAssetId: activeAssetId,
-          guestSecret: activeAssetSecret,
-          token,
-          draftUuid: initialDraftUuid,
-        });
-        if (controller.signal.aborted) return null;
-        setBgRemovedLogo(res.imageDataUrl);
-        setBgRemovedSourceRef(sourceUrl);
-        return res.imageDataUrl;
-      } catch (err) {
-        if (controller.signal.aborted) return null;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : "AI background removal failed. Restored original image.";
-        setBgRemovalError(msg);
-        setAutoRemoveBgInCrop(false);
-        showFeedback(msg, "error");
-        return null;
-      } finally {
-        if (bgAbortRef.current === controller) {
-          bgAbortRef.current = null;
-          setIsProcessingBg(false);
-        }
-      }
+      })();
+      bgRemovePromiseRef.current = task;
+      return task;
     },
     [
       bgRemovedLogo,
@@ -991,6 +1137,31 @@ export function DesignStudioModal({
       initialDraftUuid,
     ]
   );
+
+  // Load filtered font category stylesheets on demand cleanly without blocking initial mount
+  const filteredFontLibrary = useMemo(() => {
+    const q = fontSearchQuery.trim().toLowerCase();
+    return fontLibrary.filter((f) => {
+      if (!f.is_active) return false;
+      if (fontCategoryFilter !== "All" && f.category !== fontCategoryFilter) return false;
+      if (q && !f.font_name.toLowerCase().includes(q) && !f.category.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [fontLibrary, fontCategoryFilter, fontSearchQuery]);
+
+  useEffect(() => {
+    if (!isOpen || currentStep !== "studio") return;
+    if (filteredFontLibrary.length > 0) {
+      loadFontsOnDemand(filteredFontLibrary.slice(0, 16));
+    }
+    for (const el of [...frontElements, ...backElements, ...leftElements, ...rightElements]) {
+      if (el.type === "text" && el.fontFamily) {
+        void ensureFontLoaded(el.fontFamily, fontLibrary);
+      }
+    }
+  }, [isOpen, currentStep, filteredFontLibrary, frontElements, backElements, leftElements, rightElements, fontLibrary]);
 
   // Re-generate recoloured preview ALWAYS from the clean base image (never from previously recoloured output)
   useEffect(() => {
@@ -1187,23 +1358,63 @@ export function DesignStudioModal({
       bgAbortRef.current = null;
     }
 
+    // Open Crop page immediately (<50ms) via synchronous object URL without waiting for FileReader or BG removal
+    if (instantCropBlobRef.current) {
+      try {
+        URL.revokeObjectURL(instantCropBlobRef.current);
+      } catch {}
+    }
+    const quickBlobUrl = URL.createObjectURL(file);
+    instantCropBlobRef.current = quickBlobUrl;
+    setInstantCropBlobUrl(quickBlobUrl);
+    setUploadedLogoName(file.name);
+    setBgRemovedLogo(null);
+    setBgRemovedSourceRef(null);
+    setBgRemovalError(null);
+    setSelectedLogoColor(null);
+    setRecoloredLogoUrl(null);
+    setLogoAssetId(null);
+    setLogoAssetSecret(null);
+    setColorDropdownOpen(false);
+    setCropBox({ x: 5, y: 5, width: 90, height: 90 });
+    setCurrentStep("crop");
+
+    const detectAlreadyTransparent = (imgUrl: string): Promise<boolean> =>
+      new Promise((resolve) => {
+        if (ext === "svg" || file.type === "image/svg+xml") {
+          resolve(true);
+          return;
+        }
+        const img = new window.Image();
+        img.onload = () => {
+          try {
+            const c = document.createElement("canvas");
+            c.width = 24;
+            c.height = 24;
+            const ctx = c.getContext("2d");
+            if (!ctx) return resolve(false);
+            ctx.drawImage(img, 0, 0, 24, 24);
+            const data = ctx.getImageData(0, 0, 24, 24).data;
+            let transparentCorners = 0;
+            for (const [px, py] of [[1, 1], [22, 1], [1, 22], [22, 22]]) {
+              if (data[(py * 24 + px) * 4 + 3] < 20) transparentCorners++;
+            }
+            resolve(transparentCorners >= 3);
+          } catch {
+            resolve(false);
+          }
+        };
+        img.onerror = () => resolve(false);
+        img.src = imgUrl;
+      });
+
     const reader = new FileReader();
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       if (e.target?.result) {
         const uploadedDataUrl = e.target.result as string;
         setRawUploadedLogo(uploadedDataUrl);
-        setUploadedLogoName(file.name);
-        setBgRemovedLogo(null);
-        setBgRemovedSourceRef(null);
-        setBgRemovalError(null);
-        setSelectedLogoColor(null);
-        setRecoloredLogoUrl(null);
-        setLogoAssetId(null);
-        setLogoAssetSecret(null);
-        setColorDropdownOpen(false);
-        setCropBox({ x: 5, y: 5, width: 90, height: 90 });
-        setCurrentStep("crop");
 
+        // Fire S3 original upload in parallel without blocking background removal or crop handles
         const uploadPromise = uploadOriginalLogoToBackend(uploadedDataUrl, {
           fileName: file.name,
           draftUuid: initialCustomization?.draftUuid || null,
@@ -1218,7 +1429,13 @@ export function DesignStudioModal({
         logoUploadPromiseRef.current = uploadPromise;
 
         if (autoRemoveBgInCrop && bgRemovalEnabled) {
-          void triggerAiBackgroundRemoval(uploadedDataUrl, file.name);
+          const alreadyTransparent = await detectAlreadyTransparent(quickBlobUrl);
+          if (alreadyTransparent) {
+            setBgRemovedLogo(uploadedDataUrl);
+            setBgRemovedSourceRef(uploadedDataUrl);
+          } else {
+            void triggerAiBackgroundRemoval(uploadedDataUrl, file.name);
+          }
         } else if (!bgRemovalEnabled) {
           setAutoRemoveBgInCrop(false);
         }
@@ -1327,21 +1544,29 @@ export function DesignStudioModal({
     window.addEventListener("pointerup", onPointerUp);
   };
 
-  // Handle Remove Background toggle in Crop modal
+  // Handle Remove Background toggle in Crop modal (responsive even if mid-flight)
   const handleToggleCropBgRemoval = async () => {
     if (!bgRemovalEnabled) {
       showFeedback("Background removal is disabled for this product.", "error");
       return;
     }
-    if (isProcessingBg || !rawUploadedLogo) return;
+    const sourceTarget = rawUploadedLogo || instantCropBlobUrl;
+    if (!sourceTarget) return;
     const nextEnabled = !autoRemoveBgInCrop;
     setAutoRemoveBgInCrop(nextEnabled);
     setBgRemovalError(null);
 
-    if (nextEnabled) {
-      if (!bgRemovedLogo || bgRemovedSourceRef !== rawUploadedLogo) {
-        await triggerAiBackgroundRemoval(rawUploadedLogo, uploadedLogoName);
+    if (!nextEnabled) {
+      if (bgAbortRef.current) {
+        bgAbortRef.current.abort();
+        bgAbortRef.current = null;
       }
+      setIsProcessingBg(false);
+      return;
+    }
+
+    if (rawUploadedLogo && (!bgRemovedLogo || bgRemovedSourceRef !== rawUploadedLogo)) {
+      await triggerAiBackgroundRemoval(rawUploadedLogo, uploadedLogoName);
     }
   };
 
@@ -1358,17 +1583,21 @@ export function DesignStudioModal({
 
   // Confirm Crop & Proceed to Step 3 (Loading)
   const handleConfirmCropAndUse = async () => {
-    if (!rawUploadedLogo || isProcessingBg) return;
+    const fallbackImg = rawUploadedLogo || instantCropBlobUrl;
+    if (!fallbackImg) return;
 
     setCurrentStep("loading");
 
     try {
-      // 1. Ensure background-removed base image is ready if Remove Background is enabled
-      let baseSource = rawUploadedLogo;
+      // 1. Wait for in-flight BG removal ONLY if customer left Remove Background enabled
+      let baseSource = fallbackImg;
       if (autoRemoveBgInCrop && bgRemovalEnabled) {
-        if (bgRemovedLogo && bgRemovedSourceRef === rawUploadedLogo) {
+        if (bgRemovedLogo && (!rawUploadedLogo || bgRemovedSourceRef === rawUploadedLogo)) {
           baseSource = bgRemovedLogo;
-        } else {
+        } else if (bgRemovePromiseRef.current) {
+          const inFlight = await bgRemovePromiseRef.current.catch(() => null);
+          if (inFlight) baseSource = inFlight;
+        } else if (rawUploadedLogo) {
           const processedBg = await triggerAiBackgroundRemoval(rawUploadedLogo, uploadedLogoName);
           if (processedBg) baseSource = processedBg;
         }
@@ -1461,7 +1690,7 @@ export function DesignStudioModal({
           locked: false,
           visible: true,
           imageUrl: croppedUrl,
-          rawUploadedUrl: rawUploadedLogo,
+          rawUploadedUrl: rawUploadedLogo || fallbackImg,
           bgRemovedUrl: autoRemoveBgInCrop ? baseSource : undefined,
           logoColorHex: selectedLogoColor,
           hasRemovedBg: autoRemoveBgInCrop,
@@ -2816,15 +3045,13 @@ export function DesignStudioModal({
                   </div>
                 )}
 
-                {/* AI Processing Loading Overlay */}
+                {/* Non-blocking status pill for background processing (never blocks crop handles or controls) */}
                 {(isProcessingBg || isRecoloringLogo) && (
-                  <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-white/80 backdrop-blur-[2px] gap-2 px-4 text-center">
-                    <Loader2 size={26} className="animate-spin text-[#80011F]" />
-                    <p className="text-xs font-medium text-gray-900">
-                      {isProcessingBg
-                        ? "Removing background with AI..."
-                        : "Applying logo colour..."}
-                    </p>
+                  <div className="pointer-events-none absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5 rounded-full bg-white/95 border border-rose-200 px-3 py-1 shadow-sm">
+                    <Loader2 size={13} className="animate-spin text-[#80011F]" />
+                    <span className="text-[11px] font-medium text-gray-800">
+                      {isProcessingBg ? "Refining background..." : "Applying colour..."}
+                    </span>
                   </div>
                 )}
               </div>
@@ -2988,11 +3215,11 @@ export function DesignStudioModal({
 
             <button
               type="button"
-              disabled={isProcessingBg || isRecoloringLogo}
+              disabled={isRecoloringLogo}
               onClick={handleConfirmCropAndUse}
               className="flex items-center gap-2 rounded-xl bg-[#80011F] hover:bg-[#680119] disabled:opacity-60 disabled:cursor-not-allowed px-6 py-2.5 text-xs sm:text-sm font-medium text-white shadow-md hover:shadow-lg transition-all cursor-pointer"
             >
-              <span>{isProcessingBg ? "Processing..." : "Crop & Use"}</span>
+              <span>Crop &amp; Use</span>
               <ArrowRight size={16} />
             </button>
           </div>
@@ -3727,7 +3954,7 @@ export function DesignStudioModal({
                             <text
                               fill={el.color || "#FFFFFF"}
                               fontSize={Math.max(16, (el.fontSize || 22) * 1.25)}
-                              fontFamily={el.fontFamily || "Poppins"}
+                              fontFamily={getFontCssStack(el.fontFamily, fontLibrary)}
                               fontWeight={el.bold ? "bold" : "normal"}
                               fontStyle={el.italic ? "italic" : "normal"}
                               textAnchor="middle"
@@ -3744,7 +3971,7 @@ export function DesignStudioModal({
                         {el.type === "text" && !el.isCurved && (
                           <span
                             style={{
-                              fontFamily: el.fontFamily || "Poppins",
+                              fontFamily: getFontCssStack(el.fontFamily, fontLibrary),
                               fontWeight: el.bold ? "bold" : "normal",
                               fontStyle: el.italic ? "italic" : "normal",
                               textDecoration: el.underline ? "underline" : "none",
@@ -4159,38 +4386,46 @@ export function DesignStudioModal({
                                 </div>
                               </div>
 
-                              {/* Logo Print Type (Embroidery / Printing ONLY for Logo Layers) */}
+                              {/* Dynamic Logo Print Type: Embroidery shows ONLY when quantity exceeds threshold */}
                               {selectedElement.type === "logo" && (
                                 <div className="pt-2 border-t border-rose-100">
                                   <span className="text-[11px] font-medium text-gray-800 block mb-1.5">
                                     Print Type (Selected Logo)
                                   </span>
-                                  <div className="grid grid-cols-2 gap-1.5">
-                                    {enabledLogoPrintTypes.map((pt) => {
-                                      const activePt = (selectedElement.printType || printType) === pt;
-                                      return (
-                                        <button
-                                          key={`logo-pt-${pt}`}
-                                          type="button"
-                                          onClick={() => {
-                                            setPrintType(pt);
-                                            setCurrentElements((prev) =>
-                                              prev.map((el) =>
-                                                el.id === selectedElement.id ? { ...el, printType: pt } : el
-                                              )
-                                            );
-                                          }}
-                                          className={`rounded-lg border py-1.5 text-[11px] font-medium transition-all cursor-pointer ${
-                                            activePt
-                                              ? "bg-[#80011F] text-white border-[#80011F]"
-                                              : "bg-white text-gray-700 border-gray-200 hover:border-rose-300"
-                                          }`}
-                                        >
-                                          {pt}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
+                                  {embroideryEligibleByQty ? (
+                                    <div className="grid grid-cols-1 gap-1.5">
+                                      {enabledLogoPrintTypes.map((pt) => {
+                                        const activePt = (selectedElement.printType || printType) === pt;
+                                        return (
+                                          <button
+                                            key={`logo-pt-${pt}`}
+                                            type="button"
+                                            onClick={() => {
+                                              setPrintType(pt);
+                                              setCurrentElements((prev) =>
+                                                prev.map((el) =>
+                                                  el.id === selectedElement.id ? { ...el, printType: pt } : el
+                                                )
+                                              );
+                                            }}
+                                            className={`rounded-lg border py-1.5 text-[11px] font-medium transition-all cursor-pointer ${
+                                              activePt
+                                                ? "bg-[#80011F] text-white border-[#80011F]"
+                                                : "bg-white text-gray-700 border-gray-200 hover:border-rose-300"
+                                            }`}
+                                          >
+                                            {pt}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  ) : (
+                                    <p className="text-[11px] text-gray-500 rounded-lg border border-dashed border-gray-200 bg-gray-50 px-2.5 py-2 leading-snug">
+                                      {embroideryEnabled
+                                        ? `Standard printing active. Embroidery unlocks above ${effectiveEmbroideryThreshold} pcs (current qty: ${totalQuantity} pcs).`
+                                        : "Standard printing active for this product."}
+                                    </p>
+                                  )}
                                 </div>
                               )}
 
@@ -4345,23 +4580,80 @@ export function DesignStudioModal({
                               />
                             </div>
                           )}
-                          <select
-                            value={selectedElement.fontFamily || "Poppins"}
-                            onChange={(e) =>
-                              setCurrentElements((prev) =>
-                                prev.map((item) =>
-                                  item.id === selectedElement.id ? { ...item, fontFamily: e.target.value } : item
-                                )
-                              )
-                            }
-                            className="w-full rounded-xl border border-gray-300 bg-white px-2.5 py-1.5 text-xs focus:border-[#80011F] focus:outline-hidden"
-                          >
-                            {AVAILABLE_FONTS.map((f) => (
-                              <option key={f.name} value={f.name}>
-                                {f.label}
-                              </option>
-                            ))}
-                          </select>
+                          {/* Comprehensive Searchable Font Styles Library */}
+                          <div className="space-y-2 rounded-xl border border-rose-100 bg-[#FFFDFE] p-2">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[11px] font-medium text-gray-700">Font Styles ({filteredFontLibrary.length})</span>
+                              <span className="text-[10px] font-medium text-[#80011F] truncate max-w-[110px]">
+                                {selectedElement.fontFamily || "Poppins"}
+                              </span>
+                            </div>
+                            <div className="relative">
+                              <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
+                              <input
+                                type="text"
+                                value={fontSearchQuery}
+                                onChange={(e) => setFontSearchQuery(e.target.value)}
+                                placeholder="Search fonts..."
+                                className="w-full rounded-lg border border-gray-200 bg-white pl-7 pr-2.5 py-1 text-[11px] focus:border-[#80011F] focus:outline-hidden"
+                              />
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {FONT_FILTER_CATEGORIES.map((cat) => (
+                                <button
+                                  key={cat}
+                                  type="button"
+                                  onClick={() => setFontCategoryFilter(cat)}
+                                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium border cursor-pointer transition-colors ${
+                                    fontCategoryFilter === cat
+                                      ? "bg-[#80011F] text-white border-[#80011F]"
+                                      : "bg-white text-gray-600 border-gray-200 hover:border-rose-200"
+                                  }`}
+                                >
+                                  {cat}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
+                              {filteredFontLibrary.map((f) => {
+                                const isSelFont =
+                                  (selectedElement.fontFamily || "Poppins").toLowerCase() ===
+                                  f.font_name.toLowerCase();
+                                return (
+                                  <button
+                                    key={f.font_name}
+                                    type="button"
+                                    onClick={() => {
+                                      void ensureFontLoaded(f.font_name, fontLibrary);
+                                      setCurrentElements((prev) =>
+                                        prev.map((item) =>
+                                          item.id === selectedElement.id
+                                            ? { ...item, fontFamily: f.font_name }
+                                            : item
+                                        )
+                                      );
+                                    }}
+                                    className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                                      isSelFont
+                                        ? "border-[#80011F] bg-rose-50/70"
+                                        : "border-gray-100 bg-white hover:border-rose-200"
+                                    }`}
+                                  >
+                                    <span
+                                      style={{ fontFamily: f.css_stack }}
+                                      className="text-xs text-gray-900 truncate"
+                                    >
+                                      {f.font_name}
+                                    </span>
+                                    <span className="text-[9px] text-gray-400 shrink-0 flex items-center gap-1">
+                                      {f.category}
+                                      {isSelFont && <Check size={11} className="text-[#80011F]" />}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
                           <div className="grid grid-cols-2 gap-2">
                             <div className="flex gap-1">
                               <button
@@ -4620,35 +4912,45 @@ export function DesignStudioModal({
                           Logo Print Type
                         </span>
                         {selectedElement?.type === "logo" ? (
-                          <div className="grid grid-cols-2 gap-1.5">
-                            {enabledLogoPrintTypes.map((pt) => {
-                              const activePt = (selectedElement.printType || printType) === pt;
-                              return (
-                                <button
-                                  key={`rp-${pt}`}
-                                  type="button"
-                                  onClick={() => {
-                                    setPrintType(pt);
-                                    setCurrentElements((prev) =>
-                                      prev.map((el) =>
-                                        el.id === selectedElement.id ? { ...el, printType: pt } : el
-                                      )
-                                    );
-                                  }}
-                                  className={`rounded-lg border py-1 text-[11px] font-medium cursor-pointer ${
-                                    activePt
-                                      ? "bg-[#80011F] text-white border-[#80011F]"
-                                      : "bg-white text-gray-700 border-gray-200"
-                                  }`}
-                                >
-                                  {pt}
-                                </button>
-                              );
-                            })}
-                          </div>
+                          embroideryEligibleByQty ? (
+                            <div className="grid grid-cols-1 gap-1.5">
+                              {enabledLogoPrintTypes.map((pt) => {
+                                const activePt = (selectedElement.printType || printType) === pt;
+                                return (
+                                  <button
+                                    key={`rp-${pt}`}
+                                    type="button"
+                                    onClick={() => {
+                                      setPrintType(pt);
+                                      setCurrentElements((prev) =>
+                                        prev.map((el) =>
+                                          el.id === selectedElement.id ? { ...el, printType: pt } : el
+                                        )
+                                      );
+                                    }}
+                                    className={`rounded-lg border py-1 text-[11px] font-medium cursor-pointer ${
+                                      activePt
+                                        ? "bg-[#80011F] text-white border-[#80011F]"
+                                        : "bg-white text-gray-700 border-gray-200"
+                                    }`}
+                                  >
+                                    {pt}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-gray-500 rounded-lg border border-dashed border-gray-200 bg-gray-50 px-2.5 py-2 leading-snug">
+                              {embroideryEnabled
+                                ? `Embroidery unlocks above ${effectiveEmbroideryThreshold} pcs (current qty: ${totalQuantity} pcs).`
+                                : "Standard printing active for this product."}
+                            </p>
+                          )
                         ) : (
                           <p className="text-[11px] text-gray-500 rounded-lg border border-dashed border-gray-200 bg-gray-50 px-2.5 py-2">
-                            Select an uploaded logo layer to choose Embroidery or Printing.
+                            {embroideryEligibleByQty
+                              ? "Select an uploaded logo layer to choose Embroidery."
+                              : "Select an uploaded logo layer to view print settings."}
                           </p>
                         )}
                       </div>
@@ -5088,32 +5390,40 @@ export function DesignStudioModal({
                             {selectedElement.hasRemovedBg ? "Restore BG" : "Remove BG"}
                           </button>
                         )}
-                        <div className="flex items-center gap-1">
-                          {enabledLogoPrintTypes.map((pt) => {
-                            const activePt = (selectedElement.printType || printType) === pt;
-                            return (
-                              <button
-                                key={`mob-pt-${pt}`}
-                                type="button"
-                                onClick={() => {
-                                  setPrintType(pt);
-                                  setCurrentElements((prev) =>
-                                    prev.map((el) =>
-                                      el.id === selectedElement.id ? { ...el, printType: pt } : el
-                                    )
-                                  );
-                                }}
-                                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold ${
-                                  activePt
-                                    ? "bg-[#80011F] text-white border-[#80011F]"
-                                    : "bg-white text-gray-700 border-gray-200"
-                                }`}
-                              >
-                                {pt}
-                              </button>
-                            );
-                          })}
-                        </div>
+                        {embroideryEligibleByQty ? (
+                          <div className="flex items-center gap-1">
+                            {enabledLogoPrintTypes.map((pt) => {
+                              const activePt = (selectedElement.printType || printType) === pt;
+                              return (
+                                <button
+                                  key={`mob-pt-${pt}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setPrintType(pt);
+                                    setCurrentElements((prev) =>
+                                      prev.map((el) =>
+                                        el.id === selectedElement.id ? { ...el, printType: pt } : el
+                                      )
+                                    );
+                                  }}
+                                  className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold ${
+                                    activePt
+                                      ? "bg-[#80011F] text-white border-[#80011F]"
+                                      : "bg-white text-gray-700 border-gray-200"
+                                  }`}
+                                >
+                                  {pt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <span className="text-[10px] text-gray-500">
+                            {embroideryEnabled
+                              ? `Embroidery > ${effectiveEmbroideryThreshold} pcs`
+                              : "Printing"}
+                          </span>
+                        )}
                       </>
                     )}
                   </div>
@@ -5122,6 +5432,69 @@ export function DesignStudioModal({
 
               {mobileActiveTab === "text" && (
                 <div className="space-y-3">
+                  {/* Mobile Font Styles Selector when a text element is active (or choose next text font) */}
+                  {selectedElement?.type === "text" && (
+                    <div className="space-y-1.5 rounded-xl border border-rose-100 bg-rose-50/20 p-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold uppercase text-gray-600">Font Style</span>
+                        <input
+                          type="text"
+                          value={fontSearchQuery}
+                          onChange={(e) => setFontSearchQuery(e.target.value)}
+                          placeholder="Search font..."
+                          className="w-32 rounded-lg border border-gray-200 bg-white px-2 py-0.5 text-[11px]"
+                        />
+                      </div>
+                      <div className="flex gap-1 overflow-x-auto pb-0.5">
+                        {FONT_FILTER_CATEGORIES.map((cat) => (
+                          <button
+                            key={`mob-cat-${cat}`}
+                            type="button"
+                            onClick={() => setFontCategoryFilter(cat)}
+                            className={`rounded-md px-2 py-0.5 text-[10px] font-medium border shrink-0 ${
+                              fontCategoryFilter === cat
+                                ? "bg-[#80011F] text-white border-[#80011F]"
+                                : "bg-white text-gray-600 border-gray-200"
+                            }`}
+                          >
+                            {cat}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex gap-1.5 overflow-x-auto py-0.5">
+                        {filteredFontLibrary.slice(0, 24).map((f) => {
+                          const activeFont =
+                            (selectedElement.fontFamily || "Poppins").toLowerCase() ===
+                            f.font_name.toLowerCase();
+                          return (
+                            <button
+                              key={`mob-f-${f.font_name}`}
+                              type="button"
+                              onClick={() => {
+                                void ensureFontLoaded(f.font_name, fontLibrary);
+                                setCurrentElements((prev) =>
+                                  prev.map((item) =>
+                                    item.id === selectedElement.id
+                                      ? { ...item, fontFamily: f.font_name }
+                                      : item
+                                  )
+                                );
+                              }}
+                              style={{ fontFamily: f.css_stack }}
+                              className={`rounded-lg border px-2.5 py-1 text-xs whitespace-nowrap shrink-0 ${
+                                activeFont
+                                  ? "bg-[#80011F] text-white border-[#80011F]"
+                                  : "bg-white text-gray-800 border-gray-200"
+                              }`}
+                            >
+                              {f.font_name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Text Presets horizontal / grid list */}
                   <div>
                     <label className="text-[10px] font-bold uppercase text-gray-500 tracking-wider block mb-1">

@@ -54,6 +54,7 @@ import {
   saveCustomizationDraft,
   type PersistedCustomizationDraft,
 } from "@/lib/customizationPersistence";
+import { fetchPublicTippingConfig } from "./design-studio/canvasUtils";
 
 /**
  * Dynamically determines the customized apparel option label based on the product category.
@@ -279,6 +280,30 @@ export function ProductConfigurator({
   const [printText, setPrintText] = useState("");
   const [logoName, setLogoName] = useState<string | null>(null);
   const [logoPreview, setLogoPreview] = useState<string | null>(null);
+  const [embroideryRule, setEmbroideryRule] = useState<{ enabled: boolean; threshold: number }>({
+    enabled: true,
+    threshold: 100,
+  });
+
+  useEffect(() => {
+    let active = true;
+    fetchPublicTippingConfig(product.slug)
+      .then((meta) => {
+        if (!active || !meta) return;
+        const pc = meta.productConfig;
+        const g = meta.global;
+        const enabled = (g?.embroidery_enabled ?? true) && (pc?.logo_config?.embroidery_enabled ?? true);
+        const threshold =
+          pc?.embroidery_min_qty_override !== null && pc?.embroidery_min_qty_override !== undefined
+            ? Number(pc.embroidery_min_qty_override)
+            : Number(g?.embroidery_min_qty ?? 100);
+        setEmbroideryRule({ enabled, threshold });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [product.slug]);
 
   // Restore saved customization draft (guest or authenticated) across page reloads & auth redirects
   useEffect(() => {
@@ -670,13 +695,64 @@ export function ProductConfigurator({
 
   const setSizeQty = (size: string, value: number) => {
     if (sizeError) setSizeError(null);
-    setQty((q) => ({
-      ...q,
+    const sanitized = Math.max(0, Math.min(9999, value));
+    const nextQtyMap = {
+      ...qty,
       [color.name]: {
-        ...(q[color.name] ?? {}),
-        [size]: Math.max(0, Math.min(9999, value)),
+        ...(qty[color.name] ?? {}),
+        [size]: sanitized,
       },
-    }));
+    };
+    setQty(nextQtyMap);
+
+    let nextTotal = 0;
+    for (const sMap of Object.values(nextQtyMap)) {
+      for (const n of Object.values(sMap)) nextTotal += Number(n) || 0;
+    }
+    if (!embroideryRule.enabled || nextTotal <= embroideryRule.threshold) {
+      const hasEmb = (arr?: { type: string; printType?: string }[]) =>
+        Boolean(arr?.some((el) => el.type === "logo" && el.printType === "Embroidery"));
+      const stripEmb = <T extends { type: string; printType?: string }>(arr?: T[]) =>
+        arr?.map((el) =>
+          el.type === "logo" && el.printType === "Embroidery"
+            ? { ...el, printType: "Printing" as const }
+            : el
+        );
+      if (
+        savedCustomDesign &&
+        (savedCustomDesign.printType === "Embroidery" ||
+          hasEmb(savedCustomDesign.frontElements) ||
+          hasEmb(savedCustomDesign.backElements) ||
+          hasEmb(savedCustomDesign.leftElements) ||
+          hasEmb(savedCustomDesign.rightElements))
+      ) {
+        setSavedCustomDesign({
+          ...savedCustomDesign,
+          printType: savedCustomDesign.printType === "Embroidery" ? "Printing" : savedCustomDesign.printType,
+          frontElements: stripEmb(savedCustomDesign.frontElements) || [],
+          backElements: stripEmb(savedCustomDesign.backElements) || [],
+          leftElements: stripEmb(savedCustomDesign.leftElements),
+          rightElements: stripEmb(savedCustomDesign.rightElements),
+        });
+      }
+      if (
+        inProgressDraft &&
+        (inProgressDraft.printType === "Embroidery" ||
+          hasEmb(inProgressDraft.frontElements) ||
+          hasEmb(inProgressDraft.backElements) ||
+          hasEmb(inProgressDraft.leftElements) ||
+          hasEmb(inProgressDraft.rightElements))
+      ) {
+        setInProgressDraft({
+          ...inProgressDraft,
+          printType: inProgressDraft.printType === "Embroidery" ? "Printing" : inProgressDraft.printType,
+          frontElements: stripEmb(inProgressDraft.frontElements) || [],
+          backElements: stripEmb(inProgressDraft.backElements) || [],
+          leftElements: stripEmb(inProgressDraft.leftElements),
+          rightElements: stripEmb(inProgressDraft.rightElements),
+        });
+      }
+    }
   };
 
   const triggerSwatchPulse = (colorName: string) => {
@@ -1269,14 +1345,13 @@ export function ProductConfigurator({
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-2 group/rev hover:opacity-90 transition-opacity cursor-pointer"
-            title="Read TeesZone 5.0 Star Google Ratings"
+            title="Read TeesZone Google Ratings"
           >
             <div className="flex items-center text-amber-500">
               {[...Array(5)].map((_, i) => (
                 <Star key={i} size={18} className="fill-amber-400 text-amber-400" />
               ))}
             </div>
-            <span className="text-base sm:text-lg font-bold text-ink">5.0</span>
             <span className="text-sm sm:text-base font-semibold text-body group-hover/rev:text-[#80011F] group-hover/rev:underline">
               Google Ratings
             </span>
@@ -1572,9 +1647,18 @@ export function ProductConfigurator({
                   </div>
                 );
               })()}
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-gray-500 font-medium">Total Quantity:</span>
-                <span className="font-bold text-gray-900">{totalQty > 0 ? `${totalQty} pcs` : "5 pcs minimum"}</span>
+                <div className="flex items-center gap-2">
+                  <span className="font-bold text-gray-900">{totalQty > 0 ? `${totalQty} pcs` : "5 pcs minimum"}</span>
+                  <button
+                    type="button"
+                    onClick={() => setCustomizerOpen(true)}
+                    className="rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-[#80011F] hover:bg-rose-100 cursor-pointer"
+                  >
+                    Edit Qty
+                  </button>
+                </div>
               </div>
               {savedCustomDesign.tipping &&
                 (savedCustomDesign.tipping.collar.type !== "none" ||
@@ -1713,7 +1797,6 @@ export function ProductConfigurator({
                 className="flex items-center gap-3 group/rev hover:opacity-90 transition-opacity"
                 title="View Google Reviews for TeesZone"
               >
-                <span className="text-3xl sm:text-4xl font-extrabold text-ink">5.0</span>
                 <div>
                   <div className="flex items-center gap-0.5 text-amber-500">
                     {[...Array(5)].map((_, i) => (
@@ -2253,6 +2336,7 @@ export function ProductConfigurator({
         onClose={handleCloseStudio}
         product={product}
         initialColorIdx={colorIdx}
+        totalQuantity={totalQty}
         initialCustomization={
           savedCustomDesign ||
           (inProgressDraft

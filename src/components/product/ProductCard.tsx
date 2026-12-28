@@ -11,7 +11,7 @@ import { useWishlist } from "@/lib/wishlist";
 import { useAuth } from "@/lib/auth";
 import { assetUrl } from "@/lib/site";
 
-import { getProductRating, TEESZONE_GOOGLE_REVIEWS_URL, isPoloProduct } from "@/data/ratings";
+import { TEESZONE_GOOGLE_REVIEWS_URL, isPoloProduct } from "@/data/ratings";
 export { isPoloProduct };
 
 export function ProductCard({ product }: { product: Product }) {
@@ -22,7 +22,6 @@ export function ProductCard({ product }: { product: Product }) {
   const saved = has(product.slug);
   const isPolo = isPoloProduct(product);
 
-  const ratingInfo = getProductRating(product.id || product.slug);
   const originalPrice = product.mrp.toLocaleString("en-IN");
   const sellingPrice = product.price.toLocaleString("en-IN");
   const discount = offPct(product);
@@ -248,14 +247,13 @@ export function ProductCard({ product }: { product: Product }) {
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
             className="mt-2 hidden sm:flex items-center gap-1.5 text-xs group/rev hover:opacity-90"
-            title="View TeesZone 5.0 Google Ratings"
+            title="View TeesZone Google Ratings"
           >
             <div className="flex items-center text-amber-500">
               {[...Array(5)].map((_, i) => (
                 <Star key={i} size={12} className="fill-amber-400 text-amber-400" />
               ))}
             </div>
-            <span className="font-bold text-ink">{ratingInfo.rating}</span>
             <span className="text-body group-hover/rev:underline">Google Ratings</span>
           </a>
 

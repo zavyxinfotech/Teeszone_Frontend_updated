@@ -13,6 +13,7 @@ import {
   type CustomerTippingConfig,
   type TippingGeometryOffsets,
 } from "./tippingRenderer";
+import { ensureFontLoaded } from "@/lib/fontLoader";
 
 const CLIENT_API_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4010/api";
@@ -42,6 +43,16 @@ export interface PublicTippingConfigPayload {
     default_collar_color: string;
     default_left_sleeve_color: string;
     default_right_sleeve_color: string;
+    embroidery_enabled?: boolean;
+    embroidery_min_qty?: number;
+    shared_mockup_config?: {
+      use_shared_model_set: boolean;
+      default_color_slug: string;
+      front_model_url: string | null;
+      back_model_url: string | null;
+      left_model_url: string | null;
+      right_model_url: string | null;
+    };
   };
   productConfig: {
     tipping_enabled: boolean;
@@ -76,6 +87,14 @@ export interface PublicTippingConfigPayload {
       max_file_size_mb: number;
       embroidery_enabled: boolean;
       printing_enabled: boolean;
+    } | null;
+    embroidery_min_qty_override?: number | null;
+    mockup_override_config?: {
+      use_override: boolean;
+      front_model_url: string | null;
+      back_model_url: string | null;
+      left_model_url: string | null;
+      right_model_url: string | null;
     } | null;
     thickness_min?: number;
     thickness_max?: number;
@@ -993,7 +1012,7 @@ export async function generateCompositeGarment(
               const fontWeight = item.bold ? "bold" : "normal";
               const fontStyle = item.italic ? "italic" : "normal";
               const fontSize = Math.max(14, Math.round((item.fontSize || 24) * (w / 800)));
-              const fontFamily = item.fontFamily || "Poppins, sans-serif";
+              const fontFamily = await ensureFontLoaded(item.fontFamily || "Poppins");
 
               ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`;
               ctx.fillStyle = item.color || "#FFFFFF";

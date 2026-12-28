@@ -170,9 +170,6 @@ export function CustomerReviewsSection({
               </div>
               <div>
                 <div className="flex items-center gap-1.5">
-                  <span className="text-2xl font-black text-ink tracking-tight">
-                    {data.rating.toFixed(1)}
-                  </span>
                   <div className="flex items-center text-amber-500">
                     {[...Array(5)].map((_, i) => (
                       <Star
@@ -184,7 +181,7 @@ export function CustomerReviewsSection({
                   </div>
                 </div>
                 <p className="text-xs font-semibold text-gray-600">
-                  Google Overall Rating · Verified Reviews
+                  Google Ratings · Verified Reviews
                 </p>
               </div>
             </div>
