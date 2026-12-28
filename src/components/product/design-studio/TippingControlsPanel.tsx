@@ -34,6 +34,8 @@ interface AreaBlockProps {
   allowIndependentDoubleColors: boolean;
   allowThickness: boolean;
   allowSpacing: boolean;
+  minThickness?: number;
+  maxThickness?: number;
   disabledNote?: string | null;
   compact?: boolean;
 }
@@ -59,6 +61,8 @@ function TippingAreaBlock({
   allowIndependentDoubleColors,
   allowThickness,
   allowSpacing,
+  minThickness = 2,
+  maxThickness = 9,
   disabledNote,
   compact,
 }: AreaBlockProps) {
@@ -245,10 +249,10 @@ function TippingAreaBlock({
                       </div>
                       <input
                         type="range"
-                        min={2}
-                        max={9}
+                        min={minThickness}
+                        max={maxThickness}
                         step={0.5}
-                        value={value.thickness}
+                        value={Math.max(minThickness, Math.min(maxThickness, value.thickness))}
                         onChange={(e) =>
                           onChange({ ...value, thickness: Number(e.target.value) })
                         }
@@ -324,6 +328,8 @@ export function TippingControlsPanel({
   const allowIndependentDoubleColors = g ? g.allow_independent_double_colors : false;
   const allowThickness = g ? g.allow_customer_thickness : true;
   const allowSpacing = g ? g.allow_customer_spacing : true;
+  const minThickness = p?.thickness_min ?? 2;
+  const maxThickness = p?.thickness_max ?? 9;
 
   const collarEnabled = p ? p.collar_tipping_enabled : true;
   const leftSleeveEnabled = p ? p.left_sleeve_tipping_enabled : true;
@@ -481,6 +487,8 @@ export function TippingControlsPanel({
         allowIndependentDoubleColors={allowIndependentDoubleColors}
         allowThickness={allowThickness}
         allowSpacing={allowSpacing}
+        minThickness={minThickness}
+        maxThickness={maxThickness}
         disabledNote={!collarEnabled ? "Disabled by admin for this product." : null}
         compact={compact}
       />
@@ -497,6 +505,8 @@ export function TippingControlsPanel({
         allowIndependentDoubleColors={allowIndependentDoubleColors}
         allowThickness={allowThickness}
         allowSpacing={allowSpacing}
+        minThickness={minThickness}
+        maxThickness={maxThickness}
         disabledNote={!leftSleeveEnabled ? "Disabled by admin for this product." : null}
         compact={compact}
       />
@@ -519,6 +529,8 @@ export function TippingControlsPanel({
           allowIndependentDoubleColors={allowIndependentDoubleColors}
           allowThickness={allowThickness}
           allowSpacing={allowSpacing}
+          minThickness={minThickness}
+          maxThickness={maxThickness}
           disabledNote={!rightSleeveEnabled ? "Disabled by admin for this product." : null}
           compact={compact}
         />

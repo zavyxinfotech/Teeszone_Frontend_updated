@@ -1,10 +1,10 @@
 /**
  * TeesZone Branded Mockup Generator & Downloader
- * Generates high-resolution (2400 x 1400) PNG presentation containing:
- * - FRONT VIEW on the left
- * - BACK VIEW on the right
+ * Generates high-resolution PNG presentation containing:
+ * - Mandatory Row 1: FRONT VIEW | BACK VIEW
+ * - Conditional Row 2: LEFT HAND VIEW / RIGHT HAND VIEW (ONLY when customized)
  * - TeesZone logo in top-right corner
- * - Product & customisation info in top-left
+ * - Product, colour, print type & tipping summary in top-left
  * - Deep burgundy (#80011F) footer contact bar (75500 67723 | teeszone.in)
  */
 
@@ -18,6 +18,7 @@ export interface BrandedMockupOptions {
   rightImageUrl?: string | null;
   colorName?: string;
   companyName?: string;
+  printSummary?: string;
 }
 
 function loadImageSafe(src: string): Promise<HTMLImageElement> {
@@ -26,7 +27,6 @@ function loadImageSafe(src: string): Promise<HTMLImageElement> {
     img.crossOrigin = "anonymous";
     img.onload = () => resolve(img);
     img.onerror = () => {
-      // If CORS or local image error, retry with bare image without crossOrigin
       const fallbackImg = new Image();
       fallbackImg.onload = () => resolve(fallbackImg);
       fallbackImg.onerror = reject;
@@ -38,8 +38,10 @@ function loadImageSafe(src: string): Promise<HTMLImageElement> {
 
 export async function generateAndDownloadBrandedMockup(
   options: BrandedMockupOptions
-): Promise<void> {
-  const hasSideViews = Boolean(options.leftImageUrl || options.rightImageUrl);
+): Promise<{ dataUrl: string; fileName: string }> {
+  const hasLeft = Boolean(options.leftImageUrl);
+  const hasRight = Boolean(options.rightImageUrl);
+  const hasSideViews = hasLeft || hasRight;
   const width = 2400;
   const height = hasSideViews ? 2280 : 1400;
 
@@ -62,22 +64,24 @@ export async function generateAndDownloadBrandedMockup(
 
   // 2. Top-Left Header: Product & Customization Title
   ctx.fillStyle = "#231F20";
-  ctx.font = "bold 44px Montserrat, Poppins, sans-serif";
+  ctx.font = "bold 42px Montserrat, Poppins, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   const displayTitle = options.companyName
     ? `${options.companyName} — ${options.productName}`
     : options.productName;
-  ctx.fillText(displayTitle.slice(0, 55), 90, 50);
+  ctx.fillText(displayTitle.slice(0, 62), 90, 46);
 
   // Subtitle
   ctx.fillStyle = "#736A6E";
-  ctx.font = "600 24px Poppins, sans-serif";
+  ctx.font = "600 22px Poppins, sans-serif";
   const colorText = options.colorName ? `Colour: ${options.colorName} • ` : "";
+  const printText = options.printSummary ? ` • ${options.printSummary}` : "";
+  const viewCount = 2 + (hasLeft ? 1 : 0) + (hasRight ? 1 : 0);
   ctx.fillText(
-    `${colorText}${hasSideViews ? "Four-View " : ""}Customised T-Shirt Mockup Presentation`,
+    `${colorText}${viewCount}-View Customised Mockup Presentation${printText}`,
     90,
-    108
+    102
   );
 
   // 3. Top-Right Header: TeesZone Logo Branding
@@ -86,12 +90,12 @@ export async function generateAndDownloadBrandedMockup(
     const logoRatio = logoImg.width / logoImg.height;
     const logoH = 68;
     const logoW = Math.round(logoH * logoRatio);
-    ctx.drawImage(logoImg, width - 90 - logoW, 46, logoW, logoH);
+    ctx.drawImage(logoImg, width - 90 - logoW, 44, logoW, logoH);
   } catch {
     ctx.fillStyle = "#80011F";
     ctx.font = "900 38px Montserrat, sans-serif";
     ctx.textAlign = "right";
-    ctx.fillText("TEESZONE", width - 90, 50);
+    ctx.fillText("TEESZONE", width - 90, 48);
   }
 
   const contentTop = 160;
@@ -101,37 +105,32 @@ export async function generateAndDownloadBrandedMockup(
   const rightColX = 1260;
 
   const drawContainedGarmentWithLabel = async (
-    imgUrl: string | undefined | null,
+    imgUrl: string,
     label: string,
     boxX: number,
     boxY: number
   ) => {
-    if (imgUrl) {
-      try {
-        const img = await loadImageSafe(imgUrl);
-        const imgW = img.naturalWidth || img.width;
-        const imgH = img.naturalHeight || img.height;
+    try {
+      const img = await loadImageSafe(imgUrl);
+      const imgW = img.naturalWidth || img.width;
+      const imgH = img.naturalHeight || img.height;
 
-        const scale = Math.min(viewWidth / imgW, viewHeight / imgH) * 0.94;
-        const renderW = Math.round(imgW * scale);
-        const renderH = Math.round(imgH * scale);
+      const scale = Math.min(viewWidth / imgW, viewHeight / imgH) * 0.94;
+      const renderW = Math.round(imgW * scale);
+      const renderH = Math.round(imgH * scale);
 
-        const renderX = boxX + Math.round((viewWidth - renderW) / 2);
-        const renderY = boxY + Math.round((viewHeight - renderH) / 2);
+      const renderX = boxX + Math.round((viewWidth - renderW) / 2);
+      const renderY = boxY + Math.round((viewHeight - renderH) / 2);
 
-        ctx.save();
-        ctx.shadowColor = "rgba(0, 0, 0, 0.08)";
-        ctx.shadowBlur = 28;
-        ctx.shadowOffsetY = 14;
-        ctx.drawImage(img, renderX, renderY, renderW, renderH);
-        ctx.restore();
-      } catch {
-        ctx.fillStyle = "#EAE5DE";
-        ctx.fillRect(boxX + 100, boxY + 100, viewWidth - 200, viewHeight - 200);
-      }
-    } else {
-      ctx.fillStyle = "#EFEAE3";
-      ctx.fillRect(boxX + 140, boxY + 100, viewWidth - 280, viewHeight - 200);
+      ctx.save();
+      ctx.shadowColor = "rgba(0, 0, 0, 0.08)";
+      ctx.shadowBlur = 28;
+      ctx.shadowOffsetY = 14;
+      ctx.drawImage(img, renderX, renderY, renderW, renderH);
+      ctx.restore();
+    } catch {
+      ctx.fillStyle = "#EAE5DE";
+      ctx.fillRect(boxX + 100, boxY + 100, viewWidth - 200, viewHeight - 200);
     }
 
     ctx.save();
@@ -141,7 +140,7 @@ export async function generateAndDownloadBrandedMockup(
     const badgeY = boxY + viewHeight + 22;
 
     ctx.fillStyle = "rgba(128, 1, 31, 0.08)";
-    drawRoundedRect(ctx, centerX - 115, badgeY - 18, 230, 36, 18);
+    drawRoundedRect(ctx, centerX - 130, badgeY - 18, 260, 36, 18);
     ctx.fill();
 
     ctx.fillStyle = "#80011F";
@@ -155,13 +154,23 @@ export async function generateAndDownloadBrandedMockup(
     options.backImageUrl ||
     (options.frontImageUrl.includes("back") ? options.frontImageUrl : "/products/polo-black-back-3d.png");
 
+  // Mandatory Views: Front View (Left) & Back View (Right)
   await drawContainedGarmentWithLabel(frontSrc, "FRONT VIEW", leftColX, contentTop);
   await drawContainedGarmentWithLabel(backSrc, "BACK VIEW", rightColX, contentTop);
 
-  if (hasSideViews) {
+  // Conditional Row 2: Draw ONLY side views that actually contain customization elements
+  if (hasLeft || hasRight) {
     const row2Top = contentTop + viewHeight + 90;
-    await drawContainedGarmentWithLabel(options.leftImageUrl, "LEFT HAND VIEW", leftColX, row2Top);
-    await drawContainedGarmentWithLabel(options.rightImageUrl, "RIGHT HAND VIEW", rightColX, row2Top);
+    if (hasLeft && hasRight) {
+      await drawContainedGarmentWithLabel(options.leftImageUrl!, "LEFT HAND VIEW", leftColX, row2Top);
+      await drawContainedGarmentWithLabel(options.rightImageUrl!, "RIGHT HAND VIEW", rightColX, row2Top);
+    } else if (hasLeft) {
+      const centerColX = Math.round((width - viewWidth) / 2);
+      await drawContainedGarmentWithLabel(options.leftImageUrl!, "LEFT HAND VIEW", centerColX, row2Top);
+    } else if (hasRight) {
+      const centerColX = Math.round((width - viewWidth) / 2);
+      await drawContainedGarmentWithLabel(options.rightImageUrl!, "RIGHT HAND VIEW", centerColX, row2Top);
+    }
   }
 
   // Bottom Deep Burgundy Contact Bar
@@ -180,13 +189,15 @@ export async function generateAndDownloadBrandedMockup(
   ctx.fillText(contactText, width / 2, footerY + footerHeight / 2);
 
   const dataUrl = canvas.toDataURL("image/png");
-  const link = document.createElement("a");
   const safeFilename = `${options.productName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-custom-mockup.png`;
+  const link = document.createElement("a");
   link.download = safeFilename;
   link.href = dataUrl;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+
+  return { dataUrl, fileName: safeFilename };
 }
 
 function drawRoundedRect(

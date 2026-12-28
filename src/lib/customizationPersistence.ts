@@ -63,7 +63,11 @@ export interface PersistedCustomizationDraft {
   customText?: string;
   frontPositionPreset?: "Left Chest" | "Right Chest" | "Center Chest";
   backPositionPreset?: "Upper Back" | "Center Back" | "Full Back" | "None";
-  printType?: "Full Colour" | "White" | "Black" | "Auto";
+  printType?: "Embroidery" | "Printing" | string;
+  isCompleted?: boolean;
+  requiredMockupViews?: string[];
+  generatedMockupUrl?: string | null;
+  generatedMockupKey?: string | null;
   activeSide?: "front" | "back" | "left" | "right";
   frontElements: StudioElement[];
   backElements: StudioElement[];
@@ -563,6 +567,48 @@ export async function saveCustomizationDraft(
     }
   }
 
+  let serverLeftPreviewUrl = draft.leftPreviewUrl || null;
+  let serverLeftPreviewKey = draft.leftPreviewKey || null;
+  if (serverLeftPreviewUrl && serverLeftPreviewUrl.startsWith("data:")) {
+    const cached = uploadCache.get(serverLeftPreviewUrl);
+    const uploaded =
+      cached ||
+      (await uploadDataUrlToS3(
+        serverLeftPreviewUrl,
+        "left-preview",
+        draft.draftUuid,
+        `left-preview-${draft.productSlug}.png`,
+        token,
+        guestSecret
+      ));
+    if (uploaded) {
+      uploadCache.set(serverLeftPreviewUrl, uploaded);
+      serverLeftPreviewUrl = uploaded.url;
+      serverLeftPreviewKey = uploaded.key;
+    }
+  }
+
+  let serverRightPreviewUrl = draft.rightPreviewUrl || null;
+  let serverRightPreviewKey = draft.rightPreviewKey || null;
+  if (serverRightPreviewUrl && serverRightPreviewUrl.startsWith("data:")) {
+    const cached = uploadCache.get(serverRightPreviewUrl);
+    const uploaded =
+      cached ||
+      (await uploadDataUrlToS3(
+        serverRightPreviewUrl,
+        "right-preview",
+        draft.draftUuid,
+        `right-preview-${draft.productSlug}.png`,
+        token,
+        guestSecret
+      ));
+    if (uploaded) {
+      uploadCache.set(serverRightPreviewUrl, uploaded);
+      serverRightPreviewUrl = uploaded.url;
+      serverRightPreviewKey = uploaded.key;
+    }
+  }
+
   const resolvedFrontElements = await resolveElementsWithS3(
     draft.frontElements || draft.customization?.views?.front?.layers || [],
     "front",
@@ -642,9 +688,14 @@ export async function saveCustomizationDraft(
         frontPreviewKey: serverFrontPreviewKey,
         backPreviewUrl: serverBackPreviewUrl,
         backPreviewKey: serverBackPreviewKey,
+        generatedMockupUrl: draft.generatedMockupUrl || null,
+        generatedMockupKey: draft.generatedMockupKey || null,
+        requiredMockupViews: draft.requiredMockupViews || null,
+        isCompleted: Boolean(draft.isCompleted),
         status: draft.status,
         customizationData: {
           ...draft,
+          isCompleted: Boolean(draft.isCompleted),
           originalLogoUrl: serverOriginalUrl,
           originalLogoKey: serverOriginalKey,
           croppedLogoUrl: serverCroppedUrl,
@@ -653,6 +704,10 @@ export async function saveCustomizationDraft(
           frontPreviewKey: serverFrontPreviewKey,
           backPreviewUrl: serverBackPreviewUrl,
           backPreviewKey: serverBackPreviewKey,
+          leftPreviewUrl: serverLeftPreviewUrl,
+          leftPreviewKey: serverLeftPreviewKey,
+          rightPreviewUrl: serverRightPreviewUrl,
+          rightPreviewKey: serverRightPreviewKey,
           logoPreview: serverLogoPreview,
           frontElements: resolvedFrontElements,
           backElements: resolvedBackElements,
@@ -687,8 +742,14 @@ export async function saveCustomizationDraft(
           frontPreviewKey: remote.frontPreviewKey || serverFrontPreviewKey,
           backPreviewUrl: normalizeMediaUrl(remote.backPreviewUrl) || serverBackPreviewUrl || draft.backPreviewUrl,
           backPreviewKey: remote.backPreviewKey || serverBackPreviewKey,
+          leftPreviewUrl: normalizeMediaUrl(serverLeftPreviewUrl) || draft.leftPreviewUrl,
+          leftPreviewKey: serverLeftPreviewKey || draft.leftPreviewKey,
+          rightPreviewUrl: normalizeMediaUrl(serverRightPreviewUrl) || draft.rightPreviewUrl,
+          rightPreviewKey: serverRightPreviewKey || draft.rightPreviewKey,
           frontElements: resolvedFrontElements,
           backElements: resolvedBackElements,
+          leftElements: resolvedLeftElements,
+          rightElements: resolvedRightElements,
           logoPreview: serverLogoPreview || draft.logoPreview,
           status: remote.status || draft.status,
         };
@@ -1023,6 +1084,17 @@ export async function clearCustomizationDraftStorage(
 export function draftToCustomDesignResult(
   draft: PersistedCustomizationDraft
 ): CustomDesignResult | null {
+  // Never display unfinished drafts in "Your Customised Design" until user actually clicks Done
+  const isExplicitlyIncomplete = draft.isCompleted === false;
+  const hasCompletedLegacyState =
+    draft.isCompleted === undefined &&
+    Boolean(draft.frontPreviewUrl) &&
+    !draft.studioOpen &&
+    (draft.status === "SAVED" || draft.status === "CART");
+  if (isExplicitlyIncomplete || (!draft.isCompleted && !hasCompletedLegacyState)) {
+    return null;
+  }
+
   const frontRawLayers =
     draft.frontElements && draft.frontElements.length > 0
       ? draft.frontElements
@@ -1075,6 +1147,11 @@ export function draftToCustomDesignResult(
   const normLeft = normalizeElements(leftRawLayers);
   const normRight = normalizeElements(rightRawLayers);
 
+  const hasLeftElements = normLeft.some((el) => el.visible !== false);
+  const hasRightElements = normRight.some((el) => el.visible !== false);
+  const normalizedPrintType =
+    draft.printType === "Embroidery" ? "Embroidery" : "Printing";
+
   return {
     draftUuid: draft.draftUuid,
     productId: draft.productId,
@@ -1095,8 +1172,8 @@ export function draftToCustomDesignResult(
       normalizeMediaUrl(draft.frontPreviewUrl) ||
       draft.garmentImageBack ||
       "",
-    leftPreviewUrl: normalizeMediaUrl(draft.leftPreviewUrl) || null,
-    rightPreviewUrl: normalizeMediaUrl(draft.rightPreviewUrl) || null,
+    leftPreviewUrl: hasLeftElements ? normalizeMediaUrl(draft.leftPreviewUrl) || null : null,
+    rightPreviewUrl: hasRightElements ? normalizeMediaUrl(draft.rightPreviewUrl) || null : null,
     frontLogoUrl:
       normalizeMediaUrl(
         draft.croppedLogoUrl ||
@@ -1130,7 +1207,15 @@ export function draftToCustomDesignResult(
     activeSide: draft.activeSide || "front",
     frontPositionPreset: draft.frontPositionPreset || "Left Chest",
     backPositionPreset: draft.backPositionPreset || "Upper Back",
-    printType: draft.printType || "Full Colour",
+    printType: normalizedPrintType,
+    isCompleted: true,
+    requiredMockupViews: draft.requiredMockupViews || [
+      "front",
+      "back",
+      ...(hasLeftElements ? ["left"] : []),
+      ...(hasRightElements ? ["right"] : []),
+    ],
+    generatedMockupUrl: normalizeMediaUrl(draft.generatedMockupUrl) || null,
     frontElements: normFront,
     backElements: normBack,
     leftElements: normLeft,

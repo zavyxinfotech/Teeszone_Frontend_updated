@@ -94,6 +94,7 @@ export interface StudioElement {
   logoColorHex?: string | null;
   hasRemovedBg?: boolean;
   isEnhanced?: boolean;
+  printType?: "Embroidery" | "Printing";
   // Text specific
   text?: string;
   fontFamily?: string;
@@ -147,7 +148,10 @@ export interface CustomDesignResult {
   activeSide?: TshirtView;
   frontPositionPreset: "Left Chest" | "Right Chest" | "Center Chest";
   backPositionPreset: "Upper Back" | "Center Back" | "Full Back" | "None";
-  printType: "Full Colour" | "White" | "Black" | "Auto";
+  printType: "Embroidery" | "Printing" | string;
+  isCompleted?: boolean;
+  requiredMockupViews?: string[];
+  generatedMockupUrl?: string | null;
   frontElements: StudioElement[];
   backElements: StudioElement[];
   leftElements?: StudioElement[];
@@ -186,7 +190,7 @@ export interface StudioDraftSnapshot {
   activeSide: TshirtView;
   frontPreset: "Left Chest" | "Right Chest" | "Center Chest";
   backPreset: "Upper Back" | "Center Back" | "Full Back" | "None";
-  printType: "Full Colour" | "White" | "Black" | "Auto";
+  printType: "Embroidery" | "Printing" | string;
   frontElements: StudioElement[];
   backElements: StudioElement[];
   leftElements?: StudioElement[];
@@ -366,10 +370,6 @@ export function DesignStudioModal({
   const { token } = useAuth();
   const initialDraftUuid = initialCustomization?.draftUuid || null;
   const isAerosoftPolo = product.slug === "aerosoft-polo-200";
-  const isPolo =
-    product.slug.includes("polo") ||
-    product.name.toLowerCase().includes("polo") ||
-    (Array.isArray(product.collections) && product.collections.includes("polo-t-shirts"));
 
   const [dynamicTshirtColors, setDynamicTshirtColors] = useState<ProductColor[] | null>(null);
   const [publicTippingMeta, setPublicTippingMeta] = useState<PublicTippingConfigPayload | null>(null);
@@ -413,6 +413,13 @@ export function DesignStudioModal({
     publicTippingMeta?.productConfig?.geometry_config ||
     initialCustomization?.tippingGeometry ||
     undefined;
+
+  const productLogoConfig = publicTippingMeta?.productConfig?.logo_config || null;
+  const logoUploadEnabled = productLogoConfig ? productLogoConfig.logo_enabled : true;
+  const bgRemovalEnabled = productLogoConfig ? productLogoConfig.bg_removal_enabled : true;
+  const cropEnabled = productLogoConfig ? productLogoConfig.crop_enabled : true;
+  const embroideryEnabled = productLogoConfig ? productLogoConfig.embroidery_enabled : true;
+  const printingEnabled = productLogoConfig ? productLogoConfig.printing_enabled : true;
 
   useEffect(() => {
     if (!isOpen || !isAerosoftPolo) return;
@@ -660,9 +667,19 @@ export function DesignStudioModal({
     () => initialCustomization?.backPositionPreset || "Upper Back"
   );
   const [sidePreset, setSidePreset] = useState<"Sleeve" | "Upper Side" | "Side Center">("Sleeve");
-  const [printType, setPrintType] = useState<"Full Colour" | "White" | "Black" | "Auto">(
-    () => initialCustomization?.printType || "Full Colour"
+  const [printType, setPrintType] = useState<"Embroidery" | "Printing">(() =>
+    initialCustomization?.printType === "Embroidery" ? "Embroidery" : "Printing"
   );
+  const enabledLogoPrintTypes: Array<"Embroidery" | "Printing"> = useMemo(() => {
+    const opts: Array<"Embroidery" | "Printing"> = [];
+    if (embroideryEnabled) opts.push("Embroidery");
+    if (printingEnabled) opts.push("Printing");
+    return opts.length > 0 ? opts : ["Embroidery", "Printing"];
+  }, [embroideryEnabled, printingEnabled]);
+  const selectedLogoPrintTypeFallback = useCallback((): "Embroidery" | "Printing" => {
+    if (enabledLogoPrintTypes.includes(printType)) return printType;
+    return enabledLogoPrintTypes[0];
+  }, [enabledLogoPrintTypes, printType]);
 
   // Undo / Redo History across all 4 views
   const [history, setHistory] = useState<
@@ -1140,13 +1157,28 @@ export function DesignStudioModal({
   // ========================================================
   const handleFileUpload = (file: File) => {
     if (!file) return;
-    const allowedTypes = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/svg+xml"];
-    if (!allowedTypes.includes(file.type) && !file.name.match(/\.(png|jpe?g|webp|svg)$/i)) {
-      showFeedback("Please upload a valid image file (PNG, JPG, JPEG, WEBP, or SVG).", "error");
+    if (!logoUploadEnabled) {
+      showFeedback("Logo uploads are disabled for this product.", "error");
       return;
     }
-    if (file.size > 25 * 1024 * 1024) {
-      showFeedback("File size exceeds 25 MB limit. Please choose a smaller logo.", "error");
+    const allowedFormats = (productLogoConfig?.allowed_formats || ["PNG", "JPG", "JPEG", "WEBP", "SVG"]).map((f) =>
+      f.toLowerCase()
+    );
+    const ext = file.name.split(".").pop()?.toLowerCase() || "";
+    const mimeOk =
+      ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/svg+xml"].includes(file.type) &&
+      (allowedFormats.includes(ext) ||
+        (file.type === "image/png" && allowedFormats.includes("png")) ||
+        (file.type === "image/jpeg" && (allowedFormats.includes("jpg") || allowedFormats.includes("jpeg"))) ||
+        (file.type === "image/webp" && allowedFormats.includes("webp")) ||
+        (file.type === "image/svg+xml" && allowedFormats.includes("svg")));
+    if (!mimeOk && !allowedFormats.includes(ext)) {
+      showFeedback(`Allowed logo formats: ${allowedFormats.join(", ").toUpperCase()}.`, "error");
+      return;
+    }
+    const maxMb = productLogoConfig?.max_file_size_mb || 25;
+    if (file.size > maxMb * 1024 * 1024) {
+      showFeedback(`File size exceeds ${maxMb} MB limit. Please choose a smaller logo.`, "error");
       return;
     }
 
@@ -1185,8 +1217,10 @@ export function DesignStudioModal({
         });
         logoUploadPromiseRef.current = uploadPromise;
 
-        if (autoRemoveBgInCrop) {
+        if (autoRemoveBgInCrop && bgRemovalEnabled) {
           void triggerAiBackgroundRemoval(uploadedDataUrl, file.name);
+        } else if (!bgRemovalEnabled) {
+          setAutoRemoveBgInCrop(false);
         }
 
         logCustomerActivity({
@@ -1295,6 +1329,10 @@ export function DesignStudioModal({
 
   // Handle Remove Background toggle in Crop modal
   const handleToggleCropBgRemoval = async () => {
+    if (!bgRemovalEnabled) {
+      showFeedback("Background removal is disabled for this product.", "error");
+      return;
+    }
     if (isProcessingBg || !rawUploadedLogo) return;
     const nextEnabled = !autoRemoveBgInCrop;
     setAutoRemoveBgInCrop(nextEnabled);
@@ -1327,7 +1365,7 @@ export function DesignStudioModal({
     try {
       // 1. Ensure background-removed base image is ready if Remove Background is enabled
       let baseSource = rawUploadedLogo;
-      if (autoRemoveBgInCrop) {
+      if (autoRemoveBgInCrop && bgRemovalEnabled) {
         if (bgRemovedLogo && bgRemovedSourceRef === rawUploadedLogo) {
           baseSource = bgRemovedLogo;
         } else {
@@ -1344,9 +1382,10 @@ export function DesignStudioModal({
       }
 
       // 3. Crop at full natural resolution preserving transparency and colour
+      const activeCropArea = cropEnabled ? cropBox : { x: 0, y: 0, width: 100, height: 100 };
       const [croppedUrl, measuredDims] = await Promise.all([
-        cropImageCanvas(sourceForCrop, cropBox),
-        measureCropDimensions(sourceForCrop, cropBox),
+        cropImageCanvas(sourceForCrop, activeCropArea),
+        measureCropDimensions(sourceForCrop, activeCropArea),
       ]);
       setCropDimensions(measuredDims);
       setCroppedLogoUrl(croppedUrl);
@@ -1427,6 +1466,7 @@ export function DesignStudioModal({
           logoColorHex: selectedLogoColor,
           hasRemovedBg: autoRemoveBgInCrop,
           isEnhanced: false,
+          printType: selectedLogoPrintTypeFallback(),
         };
       };
 
@@ -2108,40 +2148,55 @@ export function DesignStudioModal({
     setIsDownloadingMockup(true);
     try {
       const overlayAssets = publicTippingMeta?.productConfig?.overlay_assets;
+      const visibleFront = frontElements.filter((el) => el.visible);
+      const visibleBack = backElements.filter((el) => el.visible);
+      const visibleLeft = leftElements.filter((el) => el.visible);
+      const visibleRight = rightElements.filter((el) => el.visible);
+      const hasLeftCustom = visibleLeft.length > 0;
+      const hasRightCustom = visibleRight.length > 0;
+
       const [frontComposite, backComposite, leftComposite, rightComposite] = await Promise.all([
         generateCompositeGarment(
           frontGarmentImage,
           FRONT_PRINTABLE_BOUNDS,
-          frontElements.filter((el) => el.visible),
+          visibleFront,
           activeColor?.proxyFront,
           { view: "front", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.frontCollarMaskUrl || overlayAssets?.frontMockupUrl || null }
         ),
         generateCompositeGarment(
           backGarmentImage,
           BACK_PRINTABLE_BOUNDS,
-          backElements.filter((el) => el.visible),
+          visibleBack,
           activeColor?.proxyBack,
           { view: "back", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.backCollarMaskUrl || overlayAssets?.backMockupUrl || null }
         ),
-        leftGarmentImage
+        hasLeftCustom && leftGarmentImage
           ? generateCompositeGarment(
               leftGarmentImage,
               LEFT_PRINTABLE_BOUNDS,
-              leftElements.filter((el) => el.visible),
+              visibleLeft,
               activeColor?.proxyLeft,
               { view: "left", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.leftSleeveMaskUrl || null }
             )
           : Promise.resolve(null),
-        rightGarmentImage
+        hasRightCustom && rightGarmentImage
           ? generateCompositeGarment(
               rightGarmentImage,
               RIGHT_PRINTABLE_BOUNDS,
-              rightElements.filter((el) => el.visible),
+              visibleRight,
               activeColor?.proxyRight,
               { view: "right", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.rightSleeveMaskUrl || null }
             )
           : Promise.resolve(null),
       ]);
+
+      const logoPrintTypes = Array.from(
+        new Set(
+          [...visibleFront, ...visibleBack, ...visibleLeft, ...visibleRight]
+            .filter((el) => el.type === "logo")
+            .map((el) => el.printType || printType)
+        )
+      );
 
       await generateAndDownloadBrandedMockup({
         productName: product.name,
@@ -2150,7 +2205,8 @@ export function DesignStudioModal({
         leftImageUrl: leftComposite,
         rightImageUrl: rightComposite,
         colorName: activeColor.name,
-        companyName: companyNameInput || frontElements.find((el) => el.type === "text")?.text || "",
+        companyName: companyNameInput || visibleFront.find((el) => el.type === "text")?.text || "",
+        printSummary: logoPrintTypes.length > 0 ? `Logo: ${logoPrintTypes.join(" & ")}` : undefined,
       });
     } catch {
       alert("Could not generate mockup. Please try again.");
@@ -2168,35 +2224,42 @@ export function DesignStudioModal({
     setIsSavingDone(true);
     try {
       const overlayAssets = publicTippingMeta?.productConfig?.overlay_assets;
+      const visibleFront = frontElements.filter((el) => el.visible);
+      const visibleBack = backElements.filter((el) => el.visible);
+      const visibleLeft = leftElements.filter((el) => el.visible);
+      const visibleRight = rightElements.filter((el) => el.visible);
+      const hasLeftCustom = visibleLeft.length > 0;
+      const hasRightCustom = visibleRight.length > 0;
+
       const [frontComposite, backComposite, leftComposite, rightComposite] = await Promise.all([
         generateCompositeGarment(
           frontGarmentImage,
           FRONT_PRINTABLE_BOUNDS,
-          frontElements.filter((el) => el.visible),
+          visibleFront,
           activeColor?.proxyFront,
           { view: "front", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.frontCollarMaskUrl || overlayAssets?.frontMockupUrl || null }
         ),
         generateCompositeGarment(
           backGarmentImage,
           BACK_PRINTABLE_BOUNDS,
-          backElements.filter((el) => el.visible),
+          visibleBack,
           activeColor?.proxyBack,
           { view: "back", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.backCollarMaskUrl || overlayAssets?.backMockupUrl || null }
         ),
-        leftGarmentImage
+        hasLeftCustom && leftGarmentImage
           ? generateCompositeGarment(
               leftGarmentImage,
               LEFT_PRINTABLE_BOUNDS,
-              leftElements.filter((el) => el.visible),
+              visibleLeft,
               activeColor?.proxyLeft,
               { view: "left", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.leftSleeveMaskUrl || null }
             )
           : Promise.resolve(null),
-        rightGarmentImage
+        hasRightCustom && rightGarmentImage
           ? generateCompositeGarment(
               rightGarmentImage,
               RIGHT_PRINTABLE_BOUNDS,
-              rightElements.filter((el) => el.visible),
+              visibleRight,
               activeColor?.proxyRight,
               { view: "right", tipping: tippingConfig, geometry: tippingGeometry, customMaskUrl: overlayAssets?.rightSleeveMaskUrl || null }
             )
@@ -2207,6 +2270,13 @@ export function DesignStudioModal({
       const backLogoItem = backElements.find((el) => el.type === "logo");
       const leftLogoItem = leftElements.find((el) => el.type === "logo");
       const rightLogoItem = rightElements.find((el) => el.type === "logo");
+
+      const requiredMockupViews = [
+        "front",
+        "back",
+        ...(hasLeftCustom ? ["left"] : []),
+        ...(hasRightCustom ? ["right"] : []),
+      ];
 
       const result: CustomDesignResult = {
         draftUuid: initialCustomization?.draftUuid,
@@ -2250,7 +2320,14 @@ export function DesignStudioModal({
         activeSide,
         frontPositionPreset: frontPreset,
         backPositionPreset: backPreset,
-        printType: printType,
+        printType:
+          frontLogoItem?.printType ||
+          backLogoItem?.printType ||
+          leftLogoItem?.printType ||
+          rightLogoItem?.printType ||
+          printType,
+        isCompleted: true,
+        requiredMockupViews,
         frontElements,
         backElements,
         leftElements,
@@ -2512,6 +2589,7 @@ export function DesignStudioModal({
               </div>
 
               {/* Auto Background Removal Toggle */}
+              {bgRemovalEnabled && (
               <div className="mt-1 flex items-center justify-between p-3.5 rounded-2xl bg-white border border-rose-200/80 shadow-xs">
                 <div className="pr-2">
                   <p className="text-xs font-medium text-gray-900">Remove Background</p>
@@ -2537,6 +2615,7 @@ export function DesignStudioModal({
                   />
                 </button>
               </div>
+              )}
 
               {bgRemovalError && (
                 <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-[#80011F]">
@@ -2686,6 +2765,7 @@ export function DesignStudioModal({
                     />
 
                     {/* Draggable Crop Selection Box */}
+                    {cropEnabled && (
                     <div
                       onPointerDown={(e) => handleStartCropDrag("move", e)}
                       style={{
@@ -2732,6 +2812,7 @@ export function DesignStudioModal({
                         className="absolute -right-1.5 top-1/2 -translate-y-1/2 w-3 h-8 rounded-full bg-white border border-[#80011F] cursor-ew-resize"
                       />
                     </div>
+                    )}
                   </div>
                 )}
 
@@ -2752,6 +2833,7 @@ export function DesignStudioModal({
               <div className="w-full md:hidden flex flex-col gap-2">
                 <div className="grid grid-cols-2 gap-2">
                   {/* Mobile Remove Background Toggle */}
+                  {bgRemovalEnabled && (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200/80 bg-white px-3 py-2">
                     <span className="text-[11px] font-medium text-gray-800">Remove BG</span>
                     <button
@@ -2772,6 +2854,7 @@ export function DesignStudioModal({
                       />
                     </button>
                   </div>
+                  )}
 
                   {/* Mobile Logo Colour Dropdown */}
                   <div ref={mobileColorDropdownRef} className="relative">
@@ -3194,26 +3277,6 @@ export function DesignStudioModal({
                       </div>
                     )}
 
-                    {/* Print Type */}
-                    <div>
-                      <label className="text-[11px] font-bold text-gray-600">Print Type</label>
-                      <div className="grid grid-cols-3 gap-1.5 mt-1.5">
-                        {(["Full Colour", "White", "Black"] as const).map((pt) => (
-                          <button
-                            key={pt}
-                            type="button"
-                            onClick={() => setPrintType(pt)}
-                            className={`rounded-xl border py-1.5 text-[11px] font-bold transition-all cursor-pointer ${printType === pt
-                              ? "bg-[#80011F] text-white border-[#80011F] shadow-xs"
-                              : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
-                              }`}
-                          >
-                            {pt}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
                     {/* Quick Add Elements */}
                     <div>
                       <label className="text-[11px] font-bold text-gray-600">Add Quick Element</label>
@@ -3563,10 +3626,15 @@ export function DesignStudioModal({
                     )}
                     <TippingOverlaySvg
                       view={activeSide}
-                    tipping={tippingConfig}
-                    geometry={tippingGeometry}
-                    garmentMaskUrl={garmentFallbackSrc || currentGarmentImage}
-                  />
+                      tipping={tippingConfig}
+                      geometry={tippingGeometry}
+                      garmentMaskUrl={garmentFallbackSrc || currentGarmentImage}
+                      maskFallbackUrl={
+                        currentGarmentProxyFallback
+                          ? resolveApiMediaUrl(currentGarmentProxyFallback)
+                          : undefined
+                      }
+                    />
                   {(() => {
                     const assets = publicTippingMeta?.productConfig?.overlay_assets;
                     const maskUrl =
@@ -4091,6 +4159,41 @@ export function DesignStudioModal({
                                 </div>
                               </div>
 
+                              {/* Logo Print Type (Embroidery / Printing ONLY for Logo Layers) */}
+                              {selectedElement.type === "logo" && (
+                                <div className="pt-2 border-t border-rose-100">
+                                  <span className="text-[11px] font-medium text-gray-800 block mb-1.5">
+                                    Print Type (Selected Logo)
+                                  </span>
+                                  <div className="grid grid-cols-2 gap-1.5">
+                                    {enabledLogoPrintTypes.map((pt) => {
+                                      const activePt = (selectedElement.printType || printType) === pt;
+                                      return (
+                                        <button
+                                          key={`logo-pt-${pt}`}
+                                          type="button"
+                                          onClick={() => {
+                                            setPrintType(pt);
+                                            setCurrentElements((prev) =>
+                                              prev.map((el) =>
+                                                el.id === selectedElement.id ? { ...el, printType: pt } : el
+                                              )
+                                            );
+                                          }}
+                                          className={`rounded-lg border py-1.5 text-[11px] font-medium transition-all cursor-pointer ${
+                                            activePt
+                                              ? "bg-[#80011F] text-white border-[#80011F]"
+                                              : "bg-white text-gray-700 border-gray-200 hover:border-rose-300"
+                                          }`}
+                                        >
+                                          {pt}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
                               {/* Remove BG & Enhance */}
                               {selectedElement.type === "logo" && (
                                 <div className="space-y-2 pt-2 border-t border-rose-100">
@@ -4494,7 +4597,11 @@ export function DesignStudioModal({
                     Print Settings
                   </span>
                   <span className="flex items-center gap-2">
-                    <span className="text-[10px] text-[#80011F]">{printType}</span>
+                    <span className="text-[10px] text-[#80011F]">
+                      {selectedElement?.type === "logo"
+                        ? selectedElement.printType || printType
+                        : "Logo Only"}
+                    </span>
                     <ChevronDown
                       size={14}
                       className={`text-gray-500 transition-transform duration-200 ${rightAccordions.print ? "rotate-180" : ""}`}
@@ -4509,23 +4616,41 @@ export function DesignStudioModal({
                   <div className="overflow-hidden">
                     <div className="px-3 pb-3 pt-2 border-t border-rose-100/70 space-y-2.5">
                       <div>
-                        <span className="text-[11px] font-medium text-gray-700 block mb-1">Print Type</span>
-                        <div className="grid grid-cols-3 gap-1">
-                          {(["Full Colour", "White", "Black"] as const).map((pt) => (
-                            <button
-                              key={`rp-${pt}`}
-                              type="button"
-                              onClick={() => setPrintType(pt)}
-                              className={`rounded-lg border py-1 text-[11px] font-medium cursor-pointer ${
-                                printType === pt
-                                  ? "bg-[#80011F] text-white border-[#80011F]"
-                                  : "bg-white text-gray-700 border-gray-200"
-                              }`}
-                            >
-                              {pt}
-                            </button>
-                          ))}
-                        </div>
+                        <span className="text-[11px] font-medium text-gray-700 block mb-1">
+                          Logo Print Type
+                        </span>
+                        {selectedElement?.type === "logo" ? (
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {enabledLogoPrintTypes.map((pt) => {
+                              const activePt = (selectedElement.printType || printType) === pt;
+                              return (
+                                <button
+                                  key={`rp-${pt}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setPrintType(pt);
+                                    setCurrentElements((prev) =>
+                                      prev.map((el) =>
+                                        el.id === selectedElement.id ? { ...el, printType: pt } : el
+                                      )
+                                    );
+                                  }}
+                                  className={`rounded-lg border py-1 text-[11px] font-medium cursor-pointer ${
+                                    activePt
+                                      ? "bg-[#80011F] text-white border-[#80011F]"
+                                      : "bg-white text-gray-700 border-gray-200"
+                                  }`}
+                                >
+                                  {pt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-gray-500 rounded-lg border border-dashed border-gray-200 bg-gray-50 px-2.5 py-2">
+                            Select an uploaded logo layer to choose Embroidery or Printing.
+                          </p>
+                        )}
                       </div>
                       {activeSide === "front" && (
                         <div>
@@ -4953,13 +5078,43 @@ export function DesignStudioModal({
                       </span>
                     </button>
                     {selectedElement?.type === "logo" && (
-                      <button
-                        type="button"
-                        onClick={() => handleToggleBgRemoval(selectedElement.id)}
-                        className="px-3 py-1.5 rounded-xl bg-[#80011F] text-white text-xs font-bold"
-                      >
-                        {selectedElement.hasRemovedBg ? "Restore BG" : "Remove BG"}
-                      </button>
+                      <>
+                        {bgRemovalEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleBgRemoval(selectedElement.id)}
+                            className="px-3 py-1.5 rounded-xl bg-[#80011F] text-white text-xs font-bold"
+                          >
+                            {selectedElement.hasRemovedBg ? "Restore BG" : "Remove BG"}
+                          </button>
+                        )}
+                        <div className="flex items-center gap-1">
+                          {enabledLogoPrintTypes.map((pt) => {
+                            const activePt = (selectedElement.printType || printType) === pt;
+                            return (
+                              <button
+                                key={`mob-pt-${pt}`}
+                                type="button"
+                                onClick={() => {
+                                  setPrintType(pt);
+                                  setCurrentElements((prev) =>
+                                    prev.map((el) =>
+                                      el.id === selectedElement.id ? { ...el, printType: pt } : el
+                                    )
+                                  );
+                                }}
+                                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold ${
+                                  activePt
+                                    ? "bg-[#80011F] text-white border-[#80011F]"
+                                    : "bg-white text-gray-700 border-gray-200"
+                                }`}
+                              >
+                                {pt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
                     )}
                   </div>
                 </div>

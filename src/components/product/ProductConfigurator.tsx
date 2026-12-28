@@ -363,9 +363,11 @@ export function ProductConfigurator({
             activeSide: restoredDraft.activeSide || "front",
             frontPreset: restoredDraft.frontPositionPreset || "Left Chest",
             backPreset: restoredDraft.backPositionPreset || "Upper Back",
-            printType: restoredDraft.printType || "Full Colour",
+            printType: restoredDraft.printType || "Printing",
             frontElements: restoredDraft.frontElements || [],
             backElements: restoredDraft.backElements || [],
+            leftElements: restoredDraft.leftElements || [],
+            rightElements: restoredDraft.rightElements || [],
           });
           setRestoredVersion((v) => v + 1);
         }
@@ -381,8 +383,10 @@ export function ProductConfigurator({
           localStorage.getItem(`teeszone_custom_design_guest_${product.slug}`);
         if (raw) {
           const parsed = JSON.parse(raw) as CustomDesignResult;
-          setSavedCustomDesign(parsed);
-          return;
+          if (parsed && parsed.isCompleted !== false && parsed.frontPreviewUrl) {
+            setSavedCustomDesign(parsed);
+            return;
+          }
         }
       } catch {}
 
@@ -415,7 +419,7 @@ export function ProductConfigurator({
                 companyName: design.companyName || "",
                 frontPositionPreset: design.frontPositionPreset || "Left Chest",
                 backPositionPreset: design.backPositionPreset || "Upper Back",
-                printType: design.printType || "Full Colour",
+                printType: design.printType || "Printing",
                 frontElements: design.frontElements || [],
                 backElements: design.backElements || [],
               };
@@ -480,15 +484,33 @@ export function ProductConfigurator({
           };
       const frontSrc = savedCustomDesign?.frontPreviewUrl || fallback3D.front;
       const backSrc = savedCustomDesign?.backPreviewUrl || fallback3D.back;
+      const hasLeftCustom = Boolean(savedCustomDesign?.leftPreviewUrl);
+      const hasRightCustom = Boolean(savedCustomDesign?.rightPreviewUrl);
+      const allLogoPrintTypes = savedCustomDesign
+        ? Array.from(
+            new Set(
+              [
+                ...(savedCustomDesign.frontElements || []),
+                ...(savedCustomDesign.backElements || []),
+                ...(savedCustomDesign.leftElements || []),
+                ...(savedCustomDesign.rightElements || []),
+              ]
+                .filter((el) => el.type === "logo")
+                .map((el) => el.printType || savedCustomDesign.printType || "Printing")
+            )
+          )
+        : [];
 
       await generateAndDownloadBrandedMockup({
         productName: product.name,
         frontImageUrl: frontSrc,
         backImageUrl: backSrc,
-        leftImageUrl: savedCustomDesign?.leftPreviewUrl || fallback3D.left || null,
-        rightImageUrl: savedCustomDesign?.rightPreviewUrl || fallback3D.right || null,
+        leftImageUrl: hasLeftCustom ? savedCustomDesign!.leftPreviewUrl : null,
+        rightImageUrl: hasRightCustom ? savedCustomDesign!.rightPreviewUrl : null,
         colorName: savedCustomDesign?.colorName || color.name,
         companyName: savedCustomDesign?.companyName,
+        printSummary:
+          allLogoPrintTypes.length > 0 ? `Logo: ${allLogoPrintTypes.join(" & ")}` : undefined,
       });
 
       setDownloadSuccessToast(true);
@@ -554,23 +576,8 @@ export function ProductConfigurator({
   const [isGalleryHovered, setIsGalleryHovered] = useState(false);
   const thumbnailItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
-  // Compute all available images for auto-scrolling
+  // Compute all available product gallery images (never mix unfinished or customized mockups into left gallery)
   const displayImages = useMemo(() => {
-    // If customized, showcase customized front and back previews first
-    if (savedCustomDesign?.frontPreviewUrl) {
-      const customImgs = [savedCustomDesign.frontPreviewUrl];
-      if (savedCustomDesign.backPreviewUrl) {
-        customImgs.push(savedCustomDesign.backPreviewUrl);
-      }
-      if (savedCustomDesign.leftPreviewUrl) {
-        customImgs.push(savedCustomDesign.leftPreviewUrl);
-      }
-      if (savedCustomDesign.rightPreviewUrl) {
-        customImgs.push(savedCustomDesign.rightPreviewUrl);
-      }
-      return customImgs;
-    }
-
     const imgSource = color?.image ? color : fallbackColor;
     const angles = [
       imgSource?.image,
@@ -596,7 +603,7 @@ export function ProductConfigurator({
       }
     }
     return uniqueAngles.length > 0 ? uniqueAngles : [imgSource?.image || "/products/polo-black.svg"];
-  }, [color, fallbackColor, product.colors, savedCustomDesign]);
+  }, [color, fallbackColor, product.colors]);
 
   // 3-second auto-scroll interval (pauses when user hovers gallery)
   useEffect(() => {
@@ -829,7 +836,7 @@ export function ProductConfigurator({
           inProgressDraft?.backPreset ||
           "Upper Back",
         printType:
-          savedCustomDesign?.printType || inProgressDraft?.printType || "Full Colour",
+          savedCustomDesign?.printType || inProgressDraft?.printType || "Printing",
         activeSide:
           savedCustomDesign?.activeSide || inProgressDraft?.activeSide || "front",
         frontElements:
@@ -1426,9 +1433,8 @@ export function ProductConfigurator({
         )}
 
         {/* ======================================================== */}
-        {/* YOUR CUSTOMISED DESIGN CARD (Section 11 & Screen 6/7)    */}
-        {/* ======================================================== */}
-        {savedCustomDesign ? (
+        {/* YOUR CUSTOMISED DESIGN CARD — Shown ONLY after clicking Done */}
+        {savedCustomDesign && savedCustomDesign.isCompleted !== false ? (
           <div className="mt-5 rounded-2xl border-2 border-[#80011F] bg-gradient-to-b from-[#FFFDFE] to-[#FFF8F9] p-4 sm:p-5 shadow-md animate-in fade-in duration-300">
             <div className="flex items-center justify-between border-b border-rose-100 pb-3">
               <div className="flex items-center gap-2">
@@ -1542,6 +1548,30 @@ export function ProductConfigurator({
                   {savedCustomDesign.backPositionPreset !== "None" ? ` + ${savedCustomDesign.backPositionPreset}` : ""}
                 </span>
               </div>
+              {(() => {
+                const logos = [
+                  ...(savedCustomDesign.frontElements || []).map((el) => ({ side: "Front", el })),
+                  ...(savedCustomDesign.backElements || []).map((el) => ({ side: "Back", el })),
+                  ...(savedCustomDesign.leftElements || []).map((el) => ({ side: "Left Hand", el })),
+                  ...(savedCustomDesign.rightElements || []).map((el) => ({ side: "Right Hand", el })),
+                ].filter(({ el }) => el.type === "logo");
+                if (logos.length === 0) return null;
+                const uniqueTypes = Array.from(
+                  new Set(logos.map(({ el }) => el.printType || savedCustomDesign.printType || "Printing"))
+                );
+                return (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-gray-500 font-medium">Logo Print Type:</span>
+                    <span className="font-bold text-[#80011F] text-right">
+                      {uniqueTypes.length === 1
+                        ? uniqueTypes[0]
+                        : logos
+                            .map(({ side, el }) => `${side}: ${el.printType || "Printing"}`)
+                            .join(" · ")}
+                    </span>
+                  </div>
+                );
+              })()}
               <div className="flex items-center justify-between">
                 <span className="text-gray-500 font-medium">Total Quantity:</span>
                 <span className="font-bold text-gray-900">{totalQty > 0 ? `${totalQty} pcs` : "5 pcs minimum"}</span>
@@ -2310,6 +2340,7 @@ export function ProductConfigurator({
               garmentImageBack: color?.backImage || fallbackColor?.backImage || color?.image || fallbackColor?.image || "",
               studioStep: snapshot.studioStep,
               studioOpen: true,
+              isCompleted: false,
               pendingAction: null,
               status: token ? "SAVED" : "GUEST_DRAFT",
             },
@@ -2401,6 +2432,8 @@ export function ProductConfigurator({
               garmentImageBack: resultWithUuid.garmentImageBack,
               garmentImageLeft: resultWithUuid.garmentImageLeft || undefined,
               garmentImageRight: resultWithUuid.garmentImageRight || undefined,
+              requiredMockupViews: resultWithUuid.requiredMockupViews || ["front", "back"],
+              isCompleted: true,
               studioStep: "studio",
               studioOpen: false,
               pendingAction: null,

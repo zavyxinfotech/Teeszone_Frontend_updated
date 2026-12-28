@@ -67,6 +67,18 @@ export interface PublicTippingConfigPayload {
     allowed_color_ids?: number[] | null;
     geometry_config?: TippingGeometryOffsets | null;
     overlay_assets?: Record<string, string | null> | null;
+    logo_config?: {
+      logo_enabled: boolean;
+      bg_removal_enabled: boolean;
+      crop_enabled: boolean;
+      allowed_formats: string[];
+      max_resolution_px: number;
+      max_file_size_mb: number;
+      embroidery_enabled: boolean;
+      printing_enabled: boolean;
+    } | null;
+    thickness_min?: number;
+    thickness_max?: number;
   } | null;
   colors: PublicTippingColorDTO[];
 }
