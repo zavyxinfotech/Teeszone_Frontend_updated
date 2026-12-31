@@ -31,6 +31,13 @@ export interface CropDimensions {
   pixelHeight: number;
 }
 
+export interface SelectedColorQty {
+  colorName: string;
+  colorHex: string;
+  qtyBySize: Record<string, number>;
+  totalQty: number;
+}
+
 export interface PersistedCustomizationDraft {
   draftUuid: string;
   guestSecret?: string | null;
@@ -42,6 +49,7 @@ export interface PersistedCustomizationDraft {
   colorIdx: number;
   colorName: string;
   colorHex: string;
+  selectedColors?: SelectedColorQty[];
   selectedSizesQty: Record<string, Record<string, number>>;
   printText?: string;
   logoName?: string | null;
@@ -63,7 +71,7 @@ export interface PersistedCustomizationDraft {
   customText?: string;
   frontPositionPreset?: "Left Chest" | "Right Chest" | "Center Chest";
   backPositionPreset?: "Upper Back" | "Center Back" | "Full Back" | "None";
-  printType?: "Embroidery" | "Printing" | string;
+  printType?: "Embroidery" | "Printing" | "Tipping" | string;
   isCompleted?: boolean;
   requiredMockupViews?: string[];
   generatedMockupUrl?: string | null;
@@ -348,7 +356,8 @@ async function uploadDataUrlToS3(
   draftUuid: string,
   fileName: string,
   token?: string | null,
-  guestSecret?: string | null
+  guestSecret?: string | null,
+  productSlug?: string | null
 ): Promise<{ url: string; key: string | null } | null> {
   if (!dataUrl || !dataUrl.startsWith("data:")) {
     return null;
@@ -366,6 +375,7 @@ async function uploadDataUrlToS3(
         fileName,
         kind,
         draftUuid,
+        ...(productSlug ? { productSlug } : {}),
         guestSecret: guestSecret || undefined,
       }),
     });
@@ -390,7 +400,8 @@ async function resolveElementsWithS3(
   draftUuid: string,
   uploadCache: Map<string, { url: string; key: string | null }>,
   token?: string | null,
-  guestSecret?: string | null
+  guestSecret?: string | null,
+  productSlug?: string | null
 ): Promise<StudioElement[]> {
   const out: StudioElement[] = [];
   for (const el of elements) {
@@ -404,7 +415,8 @@ async function resolveElementsWithS3(
           draftUuid,
           `${nextEl.name || "logo"}.png`,
           token,
-          guestSecret
+          guestSecret,
+          productSlug
         );
         if (res) {
           uploadCache.set(nextEl.imageUrl, res);
@@ -424,7 +436,8 @@ async function resolveElementsWithS3(
           draftUuid,
           `${nextEl.name || "original-logo"}.png`,
           token,
-          guestSecret
+          guestSecret,
+          productSlug
         );
         if (res) {
           uploadCache.set(nextEl.rawUploadedUrl, res);
@@ -495,12 +508,35 @@ export async function saveCustomizationDraft(
         draft.draftUuid,
         logoName,
         token,
-        guestSecret
+        guestSecret,
+        draft.productSlug
       ));
     if (uploaded) {
       uploadCache.set(serverOriginalUrl, uploaded);
       serverOriginalUrl = uploaded.url;
       serverOriginalKey = uploaded.key;
+    }
+  }
+
+  let serverBgRemovedUrl = draft.bgRemovedLogoUrl || null;
+  let serverBgRemovedKey: string | null = null;
+  if (serverBgRemovedUrl && serverBgRemovedUrl.startsWith("data:")) {
+    const cached = uploadCache.get(serverBgRemovedUrl);
+    const uploaded =
+      cached ||
+      (await uploadDataUrlToS3(
+        serverBgRemovedUrl,
+        "bg-removed",
+        draft.draftUuid,
+        `nobg-${logoName}`,
+        token,
+        guestSecret,
+        draft.productSlug
+      ));
+    if (uploaded) {
+      uploadCache.set(serverBgRemovedUrl, uploaded);
+      serverBgRemovedUrl = uploaded.url;
+      serverBgRemovedKey = uploaded.key;
     }
   }
 
@@ -516,7 +552,8 @@ export async function saveCustomizationDraft(
         draft.draftUuid,
         `cropped-${logoName}`,
         token,
-        guestSecret
+        guestSecret,
+        draft.productSlug
       ));
     if (uploaded) {
       uploadCache.set(serverCroppedUrl, uploaded);
@@ -537,7 +574,8 @@ export async function saveCustomizationDraft(
         draft.draftUuid,
         `front-preview-${draft.productSlug}.png`,
         token,
-        guestSecret
+        guestSecret,
+        draft.productSlug
       ));
     if (uploaded) {
       uploadCache.set(serverFrontPreviewUrl, uploaded);
@@ -558,7 +596,8 @@ export async function saveCustomizationDraft(
         draft.draftUuid,
         `back-preview-${draft.productSlug}.png`,
         token,
-        guestSecret
+        guestSecret,
+        draft.productSlug
       ));
     if (uploaded) {
       uploadCache.set(serverBackPreviewUrl, uploaded);
@@ -579,7 +618,8 @@ export async function saveCustomizationDraft(
         draft.draftUuid,
         `left-preview-${draft.productSlug}.png`,
         token,
-        guestSecret
+        guestSecret,
+        draft.productSlug
       ));
     if (uploaded) {
       uploadCache.set(serverLeftPreviewUrl, uploaded);
@@ -600,7 +640,8 @@ export async function saveCustomizationDraft(
         draft.draftUuid,
         `right-preview-${draft.productSlug}.png`,
         token,
-        guestSecret
+        guestSecret,
+        draft.productSlug
       ));
     if (uploaded) {
       uploadCache.set(serverRightPreviewUrl, uploaded);
@@ -615,7 +656,8 @@ export async function saveCustomizationDraft(
     draft.draftUuid,
     uploadCache,
     token,
-    guestSecret
+    guestSecret,
+    draft.productSlug
   );
   const resolvedBackElements = await resolveElementsWithS3(
     draft.backElements || draft.customization?.views?.back?.layers || [],
@@ -623,7 +665,8 @@ export async function saveCustomizationDraft(
     draft.draftUuid,
     uploadCache,
     token,
-    guestSecret
+    guestSecret,
+    draft.productSlug
   );
   const resolvedLeftElements = await resolveElementsWithS3(
     draft.leftElements || draft.customization?.views?.left?.layers || [],
@@ -631,7 +674,8 @@ export async function saveCustomizationDraft(
     draft.draftUuid,
     uploadCache,
     token,
-    guestSecret
+    guestSecret,
+    draft.productSlug
   );
   const resolvedRightElements = await resolveElementsWithS3(
     draft.rightElements || draft.customization?.views?.right?.layers || [],
@@ -639,7 +683,8 @@ export async function saveCustomizationDraft(
     draft.draftUuid,
     uploadCache,
     token,
-    guestSecret
+    guestSecret,
+    draft.productSlug
   );
 
   // Also resolve logoPreview if it was uploaded in the simple modal
@@ -654,7 +699,8 @@ export async function saveCustomizationDraft(
         draft.draftUuid,
         logoName,
         token,
-        guestSecret
+        guestSecret,
+        draft.productSlug
       ));
     if (uploaded) {
       uploadCache.set(serverLogoPreview, uploaded);
@@ -680,14 +726,22 @@ export async function saveCustomizationDraft(
         productVariantId: draft.productVariantId || null,
         colorName: draft.colorName,
         colorHex: draft.colorHex,
+        selectedColors: draft.selectedColors || null,
+        printType: draft.printType || null,
         originalLogoUrl: serverOriginalUrl,
         originalLogoKey: serverOriginalKey,
+        bgRemovedLogoUrl: serverBgRemovedUrl,
+        bgRemovedLogoKey: serverBgRemovedKey,
         croppedLogoUrl: serverCroppedUrl,
         croppedLogoKey: serverCroppedKey,
         frontPreviewUrl: serverFrontPreviewUrl,
         frontPreviewKey: serverFrontPreviewKey,
         backPreviewUrl: serverBackPreviewUrl,
         backPreviewKey: serverBackPreviewKey,
+        leftPreviewUrl: serverLeftPreviewUrl,
+        leftPreviewKey: serverLeftPreviewKey,
+        rightPreviewUrl: serverRightPreviewUrl,
+        rightPreviewKey: serverRightPreviewKey,
         generatedMockupUrl: draft.generatedMockupUrl || null,
         generatedMockupKey: draft.generatedMockupKey || null,
         requiredMockupViews: draft.requiredMockupViews || null,
@@ -698,6 +752,8 @@ export async function saveCustomizationDraft(
           isCompleted: Boolean(draft.isCompleted),
           originalLogoUrl: serverOriginalUrl,
           originalLogoKey: serverOriginalKey,
+          bgRemovedLogoUrl: serverBgRemovedUrl,
+          bgRemovedLogoKey: serverBgRemovedKey,
           croppedLogoUrl: serverCroppedUrl,
           croppedLogoKey: serverCroppedKey,
           frontPreviewUrl: serverFrontPreviewUrl,
@@ -912,21 +968,21 @@ export async function loadRestorableDraft(
     (candidateUuid && pointer?.draftUuid === candidateUuid ? pointer.guestSecret : null) ||
     null;
 
-  // 1. Try backend by exact draftUuid
-  if (candidateUuid) {
+  // 1. Try backend by exact urlDraftUuid (only when explicitly requested via URL & authenticated)
+  if (urlDraftUuid && token) {
     try {
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
       if (candidateSecret) headers["x-draft-secret"] = candidateSecret;
       const res = await fetch(
-        `${CLIENT_API_URL}/customization-drafts/${encodeURIComponent(candidateUuid)}`,
+        `${CLIENT_API_URL}/customization-drafts/${encodeURIComponent(urlDraftUuid)}`,
         { headers }
       );
       if (res.ok) {
         const json = await res.json();
         const remote = json?.data?.draft;
         if (remote && remote.productSlug === productSlug && remote.status !== "ORDERED") {
-          const idbFallback = await idbGetDraftByUuid(candidateUuid);
+          const idbFallback = await idbGetDraftByUuid(urlDraftUuid);
           const remoteData = (remote.customizationData || {}) as Partial<PersistedCustomizationDraft>;
           const restored: PersistedCustomizationDraft = {
             ...(idbFallback || ({} as PersistedCustomizationDraft)),
@@ -939,6 +995,8 @@ export async function loadRestorableDraft(
             productName: remote.productName,
             colorName: remote.colorName || remoteData.colorName || "",
             colorHex: remote.colorHex || remoteData.colorHex || "",
+            selectedColors: remote.selectedColors ?? remoteData.selectedColors ?? idbFallback?.selectedColors,
+            printType: remote.printType || remoteData.printType || idbFallback?.printType,
             originalLogoUrl:
               normalizeMediaUrl(remote.originalLogoUrl) ||
               idbFallback?.originalLogoUrl ||
@@ -968,8 +1026,10 @@ export async function loadRestorableDraft(
     } catch {
       // Fall through to IndexedDB / by-product lookup
     }
+  }
 
-    // Check IndexedDB for exact draftUuid
+  // Check IndexedDB for exact draftUuid
+  if (candidateUuid) {
     const idbExact = await idbGetDraftByUuid(candidateUuid);
     if (
       idbExact &&
@@ -1004,6 +1064,8 @@ export async function loadRestorableDraft(
             productName: remote.productName,
             colorName: remote.colorName || remoteData.colorName || "",
             colorHex: remote.colorHex || remoteData.colorHex || "",
+            selectedColors: remote.selectedColors ?? remoteData.selectedColors ?? idbFallback?.selectedColors,
+            printType: remote.printType || remoteData.printType || idbFallback?.printType,
             originalLogoUrl:
               normalizeMediaUrl(remote.originalLogoUrl) ||
               idbFallback?.originalLogoUrl ||
@@ -1114,7 +1176,8 @@ export function draftToCustomDesignResult(
 
   const hasTipping = Boolean(
     draft.tipping &&
-      (draft.tipping.collar?.type !== "none" ||
+      ((draft.tipping.tippingType && draft.tipping.tippingType !== "none") ||
+        draft.tipping.collar?.type !== "none" ||
         draft.tipping.leftSleeve?.type !== "none" ||
         draft.tipping.rightSleeve?.type !== "none" ||
         draft.tipping.backCollar?.type !== "none" ||
@@ -1150,7 +1213,11 @@ export function draftToCustomDesignResult(
   const hasLeftElements = normLeft.some((el) => el.visible !== false);
   const hasRightElements = normRight.some((el) => el.visible !== false);
   const normalizedPrintType =
-    draft.printType === "Embroidery" ? "Embroidery" : "Printing";
+    draft.printType === "Tipping"
+      ? "Tipping"
+      : draft.printType === "Embroidery"
+        ? "Embroidery"
+        : "Printing";
 
   return {
     draftUuid: draft.draftUuid,
@@ -1201,9 +1268,10 @@ export function draftToCustomDesignResult(
     croppedLogoUrl: normalizeMediaUrl(draft.croppedLogoUrl),
     cropArea: draft.cropArea || null,
     cropDimensions: draft.cropDimensions || null,
-    autoRemoveBg: draft.autoRemoveBg,
+    autoRemoveBg: draft.autoRemoveBg ?? false,
     companyName: draft.companyName || "",
     customText: draft.customText || "",
+    selectedColors: draft.selectedColors,
     activeSide: draft.activeSide || "front",
     frontPositionPreset: draft.frontPositionPreset || "Left Chest",
     backPositionPreset: draft.backPositionPreset || "Upper Back",

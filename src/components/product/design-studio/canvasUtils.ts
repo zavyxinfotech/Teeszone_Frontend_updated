@@ -911,6 +911,175 @@ export interface RenderLayerItem {
   strokeWidth?: number;
 }
 
+const CANONICAL_GARMENT_SIZE = 1254;
+
+export interface GarmentNormalizationMetrics {
+  scale: number;
+  translateXPct: number;
+  translateYPct: number;
+  canonicalMaskUrl: string | null;
+  hasTransparency: boolean;
+}
+
+const garmentNormCache = new Map<string, GarmentNormalizationMetrics>();
+
+export function getCachedGarmentNormalization(
+  primaryUrl?: string | null,
+  fallbackUrl?: string | null
+): GarmentNormalizationMetrics | null {
+  const key = [fallbackUrl, primaryUrl].filter(Boolean).join("|");
+  return key ? garmentNormCache.get(key) ?? null : null;
+}
+
+/**
+ * Measures visible opaque garment bounds so every T-shirt colour renders with
+ * identical canonical visual size and position (height=96%, maxWidth=94%, centered).
+ */
+export function measureGarmentNormalization(
+  primaryUrl?: string | null,
+  fallbackUrl?: string | null
+): Promise<GarmentNormalizationMetrics | null> {
+  const candidates = [fallbackUrl, primaryUrl]
+    .map((u) => (u ? resolveApiMediaUrl(u) : ""))
+    .filter((u): u is string => Boolean(u));
+  if (candidates.length === 0) return Promise.resolve(null);
+
+  const cacheKey = [fallbackUrl, primaryUrl].filter(Boolean).join("|");
+  const existing = garmentNormCache.get(cacheKey);
+  if (existing) return Promise.resolve(existing);
+
+  const tryOne = (url: string): Promise<GarmentNormalizationMetrics | null> =>
+    new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        try {
+          const nw = img.naturalWidth || img.width || 1;
+          const nh = img.naturalHeight || img.height || 1;
+          // Downsample slightly for <2ms alpha scan while preserving <0.3% precision
+          const scanMax = 384;
+          const sFactor = Math.min(1, scanMax / Math.max(nw, nh));
+          const sw = Math.max(1, Math.round(nw * sFactor));
+          const sh = Math.max(1, Math.round(nh * sFactor));
+
+          const scanCanvas = document.createElement("canvas");
+          scanCanvas.width = sw;
+          scanCanvas.height = sh;
+          const sCtx = scanCanvas.getContext("2d");
+          if (!sCtx) {
+            resolve(null);
+            return;
+          }
+          sCtx.drawImage(img, 0, 0, sw, sh);
+          const { data } = sCtx.getImageData(0, 0, sw, sh);
+
+          let minX = sw;
+          let minY = sh;
+          let maxX = -1;
+          let maxY = -1;
+          let hasTransparentPerimeter = false;
+
+          for (let y = 0; y < sh; y++) {
+            for (let x = 0; x < sw; x++) {
+              const a = data[(y * sw + x) * 4 + 3];
+              if (a <= 16) {
+                if (x === 0 || x === sw - 1 || y === 0 || y === sh - 1) {
+                  hasTransparentPerimeter = true;
+                }
+              } else {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
+            }
+          }
+
+          if (!hasTransparentPerimeter || maxX < minX || maxY < minY) {
+            resolve({
+              scale: 1,
+              translateXPct: 0,
+              translateYPct: 0,
+              canonicalMaskUrl: null,
+              hasTransparency: false,
+            });
+            return;
+          }
+
+          // Map scan bbox back to normalized [0..1] square contain coordinates
+          const maxNat = Math.max(nw, nh);
+          const containW = nw / maxNat;
+          const containH = nh / maxNat;
+          const containX = (1 - containW) / 2;
+          const containY = (1 - containH) / 2;
+
+          const bx = minX / sw;
+          const by = minY / sh;
+          const bw = (maxX - minX + 1) / sw;
+          const bh = (maxY - minY + 1) / sh;
+
+          const gx = containX + bx * containW;
+          const gy = containY + by * containH;
+          const gwNorm = bw * containW;
+          const ghNorm = bh * containH;
+
+          const cx = gx + gwNorm / 2;
+          const cy = gy + ghNorm / 2;
+
+          // Target canonical frame inside 1:1 square: maxW = 0.94, height = 0.96, center = (0.5, 0.5)
+          const k = Math.min(0.94 / Math.max(0.05, gwNorm), 0.96 / Math.max(0.05, ghNorm));
+          const translateXPct = Number(((0.5 - cx) * k * 100).toFixed(3));
+          const translateYPct = Number(((0.5 - cy) * k * 100).toFixed(3));
+
+          // Produce an aligned 512x512 canonical alpha silhouette for TippingOverlay CSS masking
+          const maskSize = 512;
+          const maskCanvas = document.createElement("canvas");
+          maskCanvas.width = maskSize;
+          maskCanvas.height = maskSize;
+          const mCtx = maskCanvas.getContext("2d");
+          let canonicalMaskUrl: string | null = null;
+          if (mCtx) {
+            const natMinX = Math.max(0, Math.floor(bx * nw));
+            const natMinY = Math.max(0, Math.floor(by * nh));
+            const natW = Math.max(1, Math.min(nw - natMinX, Math.ceil(bw * nw)));
+            const natH = Math.max(1, Math.min(nh - natMinY, Math.ceil(bh * nh)));
+            const drawScale = Math.min((maskSize * 0.94) / natW, (maskSize * 0.96) / natH);
+            const dw = natW * drawScale;
+            const dh = natH * drawScale;
+            const dx = (maskSize - dw) / 2;
+            const dy = (maskSize - dh) / 2;
+            mCtx.clearRect(0, 0, maskSize, maskSize);
+            mCtx.drawImage(img, natMinX, natMinY, natW, natH, dx, dy, dw, dh);
+            canonicalMaskUrl = maskCanvas.toDataURL("image/png");
+          }
+
+          resolve({
+            scale: Number(k.toFixed(4)),
+            translateXPct,
+            translateYPct,
+            canonicalMaskUrl,
+            hasTransparency: true,
+          });
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+
+  return (async () => {
+    for (const candidate of candidates) {
+      const res = await tryOne(candidate);
+      if (res) {
+        garmentNormCache.set(cacheKey, res);
+        return res;
+      }
+    }
+    return null;
+  })();
+}
+
 /**
  * Composite function that renders garment + printable layers into a final PNG preview.
  */
@@ -933,8 +1102,10 @@ export async function generateCompositeGarment(
 
       garmentImg.onload = async () => {
         try {
-          const w = garmentImg.naturalWidth || 800;
-          const h = garmentImg.naturalHeight || 900;
+          const nw = garmentImg.naturalWidth || CANONICAL_GARMENT_SIZE;
+          const nh = garmentImg.naturalHeight || CANONICAL_GARMENT_SIZE;
+          const w = CANONICAL_GARMENT_SIZE;
+          const h = CANONICAL_GARMENT_SIZE;
 
           const canvas = document.createElement("canvas");
           canvas.width = w;
@@ -946,8 +1117,58 @@ export async function generateCompositeGarment(
             return;
           }
 
-          // 1. Draw base garment
-          ctx.drawImage(garmentImg, 0, 0, w, h);
+          // 1. Measure visible garment bbox & draw cleanly into canonical 1254x1254 frame
+          const probe = document.createElement("canvas");
+          const pMax = 384;
+          const pScale = Math.min(1, pMax / Math.max(nw, nh));
+          const pw = Math.max(1, Math.round(nw * pScale));
+          const ph = Math.max(1, Math.round(nh * pScale));
+          probe.width = pw;
+          probe.height = ph;
+          const pCtx = probe.getContext("2d");
+          let drawnCanonical = false;
+
+          if (pCtx) {
+            pCtx.drawImage(garmentImg, 0, 0, pw, ph);
+            const pData = pCtx.getImageData(0, 0, pw, ph).data;
+            let minX = pw;
+            let minY = ph;
+            let maxX = -1;
+            let maxY = -1;
+            let hasAlpha = false;
+            for (let y = 0; y < ph; y++) {
+              for (let x = 0; x < pw; x++) {
+                const a = pData[(y * pw + x) * 4 + 3];
+                if (a <= 16) {
+                  if (x === 0 || x === pw - 1 || y === 0 || y === ph - 1) hasAlpha = true;
+                } else {
+                  if (x < minX) minX = x;
+                  if (x > maxX) maxX = x;
+                  if (y < minY) minY = y;
+                  if (y > maxY) maxY = y;
+                }
+              }
+            }
+            if (hasAlpha && maxX >= minX && maxY >= minY) {
+              const sx = Math.max(0, Math.floor((minX / pw) * nw));
+              const sy = Math.max(0, Math.floor((minY / ph) * nh));
+              const sw = Math.max(1, Math.min(nw - sx, Math.ceil(((maxX - minX + 1) / pw) * nw)));
+              const sh = Math.max(1, Math.min(nh - sy, Math.ceil(((maxY - minY + 1) / ph) * nh)));
+              const drawScale = Math.min((w * 0.94) / sw, (h * 0.96) / sh);
+              const dw = sw * drawScale;
+              const dh = sh * drawScale;
+              const dx = (w - dw) / 2;
+              const dy = (h - dh) / 2;
+              ctx.drawImage(garmentImg, sx, sy, sw, sh, dx, dy, dw, dh);
+              drawnCanonical = true;
+            }
+          }
+          if (!drawnCanonical) {
+            const fitScale = Math.min(w / nw, h / nh);
+            const dw = nw * fitScale;
+            const dh = nh * fitScale;
+            ctx.drawImage(garmentImg, (w - dw) / 2, (h - dh) / 2, dw, dh);
+          }
 
           // 1b. Draw contoured collar & sleeve tipping clipped tightly to garment alpha (source-atop)
           if (tippingOverlay?.tipping) {
@@ -1110,18 +1331,66 @@ export async function generateCompositeGarment(
       garmentImg.src = src;
     });
 
+  // Prefer proxy URL when compositing onto canvas so S3 direct-origin CORS never blocks getImageData/toDataURL
+  const isDirectS3 = garmentImageUrl.includes(".amazonaws.com");
+  const primarySrc =
+    isDirectS3 && fallbackProxyUrl
+      ? resolveApiMediaUrl(fallbackProxyUrl)
+      : garmentImageUrl;
+  const secondarySrc =
+    primarySrc === garmentImageUrl
+      ? fallbackProxyUrl && fallbackProxyUrl !== garmentImageUrl
+        ? resolveApiMediaUrl(fallbackProxyUrl)
+        : null
+      : garmentImageUrl;
+
   try {
-    return await runForSrc(garmentImageUrl);
+    return await runForSrc(primarySrc);
   } catch {
-    if (fallbackProxyUrl && fallbackProxyUrl !== garmentImageUrl) {
+    if (secondarySrc && secondarySrc !== primarySrc) {
       try {
-        return await runForSrc(resolveApiMediaUrl(fallbackProxyUrl));
+        return await runForSrc(secondarySrc);
       } catch {
         // fallback below
       }
     }
     return garmentImageUrl;
   }
+}
+
+const decodedImageSet = new Set<string>();
+const inflightPreloads = new Map<string, Promise<boolean>>();
+
+export function isImageDecoded(url?: string | null): boolean {
+  return Boolean(url && decodedImageSet.has(url));
+}
+
+export function preloadAndDecodeImage(url?: string | null): Promise<boolean> {
+  if (!url) return Promise.resolve(false);
+  if (decodedImageSet.has(url)) return Promise.resolve(true);
+  const inflight = inflightPreloads.get(url);
+  if (inflight) return inflight;
+
+  const p = new Promise<boolean>((resolve) => {
+    const img = new Image();
+    img.onload = async () => {
+      try {
+        if (typeof img.decode === "function") {
+          await img.decode().catch(() => {});
+        }
+      } catch {}
+      decodedImageSet.add(url);
+      inflightPreloads.delete(url);
+      resolve(true);
+    };
+    img.onerror = () => {
+      inflightPreloads.delete(url);
+      resolve(false);
+    };
+    img.src = url;
+  });
+  inflightPreloads.set(url, p);
+  return p;
 }
 
 function loadImage(src: string): Promise<HTMLImageElement> {

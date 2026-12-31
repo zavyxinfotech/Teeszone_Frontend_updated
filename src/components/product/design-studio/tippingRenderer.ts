@@ -15,6 +15,10 @@ export interface TippingAreaSetting {
 }
 
 export interface CustomerTippingConfig {
+  printType?: string;
+  tippingType?: TippingStyleType;
+  tippingColor?: string;
+  tippingColorName?: string;
   collar: TippingAreaSetting;
   backCollar?: TippingAreaSetting;
   leftSleeve: TippingAreaSetting;
@@ -133,8 +137,11 @@ function renderStrokePaths(
   ].join("");
 }
 
+export const FRONT_COLLAR_CLIP_PATH =
+  "M 366,26 L 410,26 L 474,126 L 395,172 L 362,92 Z M 634,26 L 590,26 L 526,126 L 605,172 L 638,92 Z";
+
 /**
- * Generates contoured SVG paths inside 1000x1000 space matching actual garment collar & cuff seams.
+ * Generates contoured SVG paths inside 1000x1000 canonical garment space matching actual garment collar & cuff seams.
  * Note: SVG stroke offset adapts to `spacing` cleanly along inward normals.
  */
 export function buildTippingSvgPaths(
@@ -167,24 +174,24 @@ export function buildTippingSvgPaths(
     geometry?.leftSleeveOffsetX || 0,
     geometry?.leftSleeveOffsetY || 0,
     geometry?.sleeveScale || 1,
-    view === "front" ? 825 : view === "back" ? 185 : 520,
-    430
+    view === "front" ? 835 : view === "back" ? 170 : 555,
+    435
   );
   const rightTf = transformAttr(
     geometry?.rightSleeveOffsetX || 0,
     geometry?.rightSleeveOffsetY || 0,
     geometry?.sleeveScale || 1,
-    view === "front" ? 175 : view === "back" ? 815 : 478,
-    430
+    view === "front" ? 165 : view === "back" ? 830 : 445,
+    435
   );
 
   if (view === "front") {
     if (effective.collar.type !== "none") {
-      // Left collar flap + right collar flap hugging lower V-neck & outer shoulder fold
-      const cLeftOuter = "M 356,68 Q 378,118 402,158 Q 442,142 482,127";
-      const cLeftInner = `M ${356 + collarGap * 0.6},${68 + collarGap * 0.35} Q ${378 + collarGap * 0.72},116 ${403 + collarGap * 0.4},${158 - collarGap * 0.92} Q 442,${142 - collarGap * 0.85} ${481 - collarGap * 0.25},${127 - collarGap * 0.76}`;
-      const cRightOuter = "M 644,68 Q 622,118 598,158 Q 564,142 530,127";
-      const cRightInner = `M ${644 - collarGap * 0.6},${68 + collarGap * 0.35} Q ${622 - collarGap * 0.72},116 ${597 - collarGap * 0.4},${158 - collarGap * 0.92} Q 564,${142 - collarGap * 0.85} ${531 + collarGap * 0.25},${127 - collarGap * 0.76}`;
+      // Left collar flap + right collar flap hugging lower leaf edge & outer collar fold strictly within collar knit
+      const cLeftOuter = "M 384,38 Q 373,92 396,160 Q 434,145 470,129";
+      const cLeftInner = `M ${384 + collarGap * 0.68},${38 + collarGap * 0.45} Q ${373 + collarGap * 0.72},92 ${397 + collarGap * 0.45},${160 - collarGap * 0.9} Q 434,${145 - collarGap * 0.85} ${469 - collarGap * 0.28},${129 - collarGap * 0.78}`;
+      const cRightOuter = "M 616,38 Q 627,92 604,160 Q 566,145 530,129";
+      const cRightInner = `M ${616 - collarGap * 0.68},${38 + collarGap * 0.45} Q ${627 - collarGap * 0.72},92 ${603 - collarGap * 0.45},${160 - collarGap * 0.9} Q 566,${145 - collarGap * 0.85} ${531 + collarGap * 0.28},${129 - collarGap * 0.78}`;
 
       collarMarkup = `<g ${collarTf} clip-path="url(#tz-clip-front-collar)">${renderStrokePaths(
         cLeftOuter,
@@ -195,52 +202,52 @@ export function buildTippingSvgPaths(
 
     // Front View: Wearer's RIGHT sleeve is viewer's LEFT; Wearer's LEFT sleeve is viewer's RIGHT
     if (effective.rightSleeve.type !== "none") {
-      const rOuter = "M 88,414 Q 160,432 230,425";
-      const rInner = `M 91,${414 - rightGap} Q 160,${432 - rightGap} 231,${425 - rightGap}`;
+      const rOuter = "M 88,420 Q 165,442 242,450";
+      const rInner = `M 92,${420 - rightGap} Q 167,${442 - rightGap} 244,${450 - rightGap}`;
       rightSleeveMarkup = `<g ${rightTf}>${renderStrokePaths(rOuter, rInner, effective.rightSleeve)}</g>`;
     }
     if (effective.leftSleeve.type !== "none") {
-      const lOuter = "M 912,414 Q 840,432 770,425";
-      const lInner = `M 909,${414 - leftGap} Q 840,${432 - leftGap} 769,${425 - leftGap}`;
+      const lOuter = "M 912,420 Q 835,442 758,450";
+      const lInner = `M 908,${420 - leftGap} Q 833,${442 - leftGap} 756,${450 - leftGap}`;
       leftSleeveMarkup = `<g ${leftTf}>${renderStrokePaths(lOuter, lInner, effective.leftSleeve)}</g>`;
     }
   } else if (view === "back") {
     if (effective.collar.type !== "none") {
-      const bCollarOuter = "M 374,56 Q 500,46 626,57";
-      const bCollarInner = `M 377,${56 - collarGap} Q 500,${46 - collarGap} 623,${57 - collarGap}`;
+      const bCollarOuter = "M 386,38 Q 500,28 614,38";
+      const bCollarInner = `M 388,${38 + collarGap} Q 500,${28 + collarGap} 612,${38 + collarGap}`;
       collarMarkup = `<g ${collarTf}>${renderStrokePaths(bCollarOuter, bCollarInner, effective.collar)}</g>`;
     }
     // Back View: Wearer's LEFT sleeve is viewer's LEFT; Wearer's RIGHT sleeve is viewer's RIGHT
     if (effective.leftSleeve.type !== "none") {
-      const lOuter = "M 98,415 Q 168,432 234,427";
-      const lInner = `M 101,${415 - leftGap} Q 168,${432 - leftGap} 235,${427 - leftGap}`;
+      const lOuter = "M 96,422 Q 170,442 242,448";
+      const lInner = `M 100,${422 - leftGap} Q 172,${442 - leftGap} 244,${448 - leftGap}`;
       leftSleeveMarkup = `<g ${leftTf}>${renderStrokePaths(lOuter, lInner, effective.leftSleeve)}</g>`;
     }
     if (effective.rightSleeve.type !== "none") {
-      const rOuter = "M 902,415 Q 832,432 766,427";
-      const rInner = `M 899,${415 - rightGap} Q 832,${432 - rightGap} 765,${427 - rightGap}`;
+      const rOuter = "M 904,422 Q 830,442 758,448";
+      const rInner = `M 900,${422 - rightGap} Q 828,${442 - rightGap} 756,${448 - rightGap}`;
       rightSleeveMarkup = `<g ${rightTf}>${renderStrokePaths(rOuter, rInner, effective.rightSleeve)}</g>`;
     }
   } else if (view === "left") {
     if (effective.collar.type !== "none") {
-      const lCollarOuter = "M 575,55 Q 492,102 411,158";
-      const lCollarInner = `M ${575 - collarGap * 0.45},${55 - collarGap * 0.85} Q ${492 - collarGap * 0.45},${102 - collarGap * 0.85} ${411 - collarGap * 0.45},${158 - collarGap * 0.85}`;
+      const lCollarOuter = "M 548,54 Q 483,100 422,152";
+      const lCollarInner = `M ${548 - collarGap * 0.45},${54 - collarGap * 0.85} Q ${483 - collarGap * 0.45},${100 - collarGap * 0.85} ${422 - collarGap * 0.45},${152 - collarGap * 0.85}`;
       collarMarkup = `<g ${collarTf}>${renderStrokePaths(lCollarOuter, lCollarInner, effective.collar)}</g>`;
     }
     if (effective.leftSleeve.type !== "none") {
-      const lCuffOuter = "M 476,422 Q 554,412 632,424";
-      const lCuffInner = `M 477,${422 - leftGap} Q 554,${412 - leftGap} 631,${424 - leftGap}`;
+      const lCuffOuter = "M 480,444 Q 556,434 630,442";
+      const lCuffInner = `M 480,${444 - leftGap} Q 556,${434 - leftGap} 630,${442 - leftGap}`;
       leftSleeveMarkup = `<g ${leftTf}>${renderStrokePaths(lCuffOuter, lCuffInner, effective.leftSleeve)}</g>`;
     }
   } else if (view === "right") {
     if (effective.collar.type !== "none") {
-      const rCollarOuter = "M 418,52 Q 505,100 584,155";
-      const rCollarInner = `M ${418 + collarGap * 0.45},${52 - collarGap * 0.85} Q ${505 + collarGap * 0.45},${100 - collarGap * 0.85} ${584 + collarGap * 0.45},${155 - collarGap * 0.85}`;
+      const rCollarOuter = "M 452,54 Q 517,100 578,152";
+      const rCollarInner = `M ${452 + collarGap * 0.45},${54 - collarGap * 0.85} Q ${517 + collarGap * 0.45},${100 - collarGap * 0.85} ${578 + collarGap * 0.45},${152 - collarGap * 0.85}`;
       collarMarkup = `<g ${collarTf}>${renderStrokePaths(rCollarOuter, rCollarInner, effective.collar)}</g>`;
     }
     if (effective.rightSleeve.type !== "none") {
-      const rCuffOuter = "M 368,424 Q 446,412 524,422";
-      const rCuffInner = `M 369,${424 - rightGap} Q 446,${412 - rightGap} 523,${422 - rightGap}`;
+      const rCuffOuter = "M 370,442 Q 444,434 520,444";
+      const rCuffInner = `M 370,${442 - rightGap} Q 444,${434 - rightGap} 520,${444 - rightGap}`;
       rightSleeveMarkup = `<g ${rightTf}>${renderStrokePaths(rCuffOuter, rCuffInner, effective.rightSleeve)}</g>`;
     }
   }
@@ -265,7 +272,7 @@ export function buildTippingSvgString(
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
     <defs>
       <clipPath id="tz-clip-front-collar">
-        <path d="M 342,10 L 658,10 L 665,92 L 606,178 L 500,138 L 394,178 L 335,92 Z" />
+        <path d="${FRONT_COLLAR_CLIP_PATH}" />
       </clipPath>
     </defs>
     ${collarMarkup}

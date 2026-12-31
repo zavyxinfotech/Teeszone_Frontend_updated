@@ -6,6 +6,7 @@ import { useRouter, usePathname } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowLeft,
   BadgeCheck,
   Check,
   CheckCircle2,
@@ -27,10 +28,21 @@ import {
   X,
 } from "lucide-react";
 import type { Product } from "@/lib/types";
-import { offPct } from "@/lib/pricing";
+import {
+  DEFAULT_SIZE_PRICING_RULE,
+  fetchPublicSizePricingRule,
+  offPct,
+  resolveExtraSizeUnitCharge,
+  resolveProductPricingTiers,
+  resolveUnitPriceAndTier,
+  type SizePricingRule,
+} from "@/lib/pricing";
+import { notify } from "@/components/ui/ToastProvider";
 import { useCart } from "@/lib/cart";
 import { useWishlist } from "@/lib/wishlist";
 import { useAuth } from "@/lib/auth";
+import { mockupsApi } from "@/lib/api";
+import { useWebsiteSettings } from "@/lib/websiteSettings";
 import { assetUrl } from "@/lib/site";
 import { logCustomerActivity } from "@/lib/activity";
 import { TEESZONE_GOOGLE_REVIEWS_URL } from "@/data/ratings";
@@ -38,6 +50,7 @@ import { VERIFIED_GOOGLE_REVIEWS } from "@/lib/googleReviews";
 import { CustomerReviewCard } from "@/components/reviews/CustomerReviewCard";
 import type { Review } from "@/lib/types";
 import { BrandDesignerModal } from "./BrandDesignerModal";
+import { ManualCustomizationRequestForm } from "./ManualCustomizationRequestForm";
 import {
   DesignStudioModal,
   CustomDesignResult,
@@ -201,13 +214,19 @@ export function ProductConfigurator({
   product: Product;
   initialReviews?: Review[];
 }) {
-  const deliveredOrdersCount = 500;
-  const { user, token } = useAuth();
+  const deliveredOrdersCount = product.ordersDelivered ?? 850;
+  const { user, token, ready: authReady } = useAuth();
+  const { isVisible: isSectionVisible, getConfig: getSettingConfig } = useWebsiteSettings();
+  const router = useRouter();
+  const pathname = usePathname();
   const { sizes: productSizes, sizeGuide: sizeGuideMap } = useMemo(
     () => getProductSizeConfig(product),
     [product]
   );
   const [colorIdx, setColorIdx] = useState(0);
+  const [addMoreColours, setAddMoreColours] = useState(false);
+  const [selectedColorIndices, setSelectedColorIndices] = useState<number[]>([0]);
+  const [multiColourNotice, setMultiColourNotice] = useState<string | null>(null);
   const fallbackColor = useMemo(
     () => product.colors.find((c) => Boolean(c.image)) ?? product.colors[0],
     [product.colors]
@@ -217,47 +236,10 @@ export function ProductConfigurator({
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const [brandDesignerOpen, setBrandDesignerOpen] = useState(false);
   const [studioOpen, setStudioOpen] = useState(false);
-
-  // Sync studioOpen state with URL query ?customize=1 across desktop/mobile viewport switches & page reloads
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-
-    const checkUrlForStudio = () => {
-      const params = new URLSearchParams(window.location.search);
-      const isCustomize = params.get("customize") === "1" || params.get("studio") === "1";
-      setStudioOpen((prev) => (prev !== isCustomize ? isCustomize : prev));
-    };
-
-    checkUrlForStudio();
-
-    const handlePopState = () => {
-      checkUrlForStudio();
-    };
-
-    window.addEventListener("popstate", handlePopState);
-    return () => window.removeEventListener("popstate", handlePopState);
-  }, []);
-
-  const handleOpenStudio = useCallback(() => {
-    setStudioOpen(true);
-    if (typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      url.searchParams.set("customize", "1");
-      window.history.pushState(null, "", url.toString());
-    }
-  }, []);
-
-  const handleCloseStudio = useCallback(() => {
-    setStudioOpen(false);
-    if (typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      url.searchParams.delete("customize");
-      url.searchParams.delete("studio");
-      window.history.replaceState(null, "", url.pathname + (url.search ? url.search : ""));
-    }
-  }, []);
+  const scrollBeforeStudioRef = useRef<number>(0);
 
   // User-isolated custom design storage key
+  const preAuthStorageKey = `teeszone_preauth_ctx_${product.slug}`;
   const customDesignStorageKey = user?.id
     ? `teeszone_custom_design_u_${user.id}_${product.slug}`
     : `teeszone_custom_design_guest_${product.slug}`;
@@ -284,6 +266,142 @@ export function ProductConfigurator({
     enabled: true,
     threshold: 100,
   });
+
+  const redirectToLoginWithContext = useCallback(() => {
+    if (typeof window === "undefined") return;
+    try {
+      sessionStorage.setItem(
+        preAuthStorageKey,
+        JSON.stringify({
+          productId: product.id,
+          productSlug: product.slug,
+          colorIdx,
+          addMoreColours,
+          selectedColorIndices,
+          qty,
+          scrollY: window.scrollY,
+        })
+      );
+    } catch {}
+    const url = new URL(window.location.href);
+    url.searchParams.set("customize", "1");
+    url.searchParams.delete("studio");
+    const returnUrl = url.pathname + url.search + url.hash;
+    router.push(`/login?next=${encodeURIComponent(returnUrl)}`);
+  }, [
+    addMoreColours,
+    colorIdx,
+    preAuthStorageKey,
+    product.id,
+    product.slug,
+    qty,
+    router,
+    selectedColorIndices,
+  ]);
+
+  // Restore saved pre-auth colour & quantity context after returning from login
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      try {
+        const raw = sessionStorage.getItem(preAuthStorageKey);
+        if (!raw) return;
+        const ctx = JSON.parse(raw) as {
+          colorIdx?: number;
+          addMoreColours?: boolean;
+          selectedColorIndices?: number[];
+          qty?: Record<string, Record<string, number>>;
+        };
+        if (
+          typeof ctx.colorIdx === "number" &&
+          ctx.colorIdx >= 0 &&
+          ctx.colorIdx < product.colors.length
+        ) {
+          setColorIdx(ctx.colorIdx);
+        }
+        if (typeof ctx.addMoreColours === "boolean") {
+          setAddMoreColours(ctx.addMoreColours);
+        }
+        if (Array.isArray(ctx.selectedColorIndices) && ctx.selectedColorIndices.length > 0) {
+          const valid = ctx.selectedColorIndices.filter(
+            (i) => typeof i === "number" && i >= 0 && i < product.colors.length
+          );
+          if (valid.length > 0) setSelectedColorIndices(valid);
+        }
+        if (ctx.qty && typeof ctx.qty === "object" && Object.keys(ctx.qty).length > 0) {
+          setQty(ctx.qty);
+        }
+        sessionStorage.removeItem(preAuthStorageKey);
+      } catch {}
+    });
+    return () => {
+      active = false;
+    };
+  }, [preAuthStorageKey, product.colors.length]);
+
+  // Enforce authentication before opening customization studio or crop interface
+  useEffect(() => {
+    if (typeof window === "undefined" || !authReady) return;
+
+    const checkUrlForStudio = () => {
+      const params = new URLSearchParams(window.location.search);
+      const isCustomize = params.get("customize") === "1" || params.get("studio") === "1";
+      if (isCustomize && !user) {
+        redirectToLoginWithContext();
+        return;
+      }
+      setStudioOpen((prev) => (prev !== isCustomize ? isCustomize : prev));
+    };
+
+    checkUrlForStudio();
+
+    const handlePopState = () => {
+      checkUrlForStudio();
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [authReady, redirectToLoginWithContext, user]);
+
+  const handleOpenStudio = useCallback(() => {
+    if (!authReady) return;
+    if (!user) {
+      redirectToLoginWithContext();
+      return;
+    }
+    if (typeof window !== "undefined") {
+      scrollBeforeStudioRef.current = window.scrollY;
+    }
+    setStudioOpen(true);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("customize", "1");
+      window.history.pushState(null, "", url.toString());
+    }
+  }, [authReady, redirectToLoginWithContext, user]);
+
+  const [selectedTierRange, setSelectedTierRange] = useState<string | null>(null);
+
+  const openModalForTier = useCallback((tierRange: string) => {
+    setSelectedTierRange(tierRange);
+    setCustomizerOpen(true);
+  }, []);
+
+  const handleCloseStudio = useCallback(() => {
+    setStudioOpen(false);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("customize");
+      url.searchParams.delete("studio");
+      window.history.replaceState(null, "", url.pathname + (url.search ? url.search : ""));
+      const savedScrollY = scrollBeforeStudioRef.current;
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: savedScrollY, behavior: "instant" as ScrollBehavior });
+      });
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -348,6 +466,21 @@ export function ProductConfigurator({
         ) {
           setQty(restoredDraft.selectedSizesQty);
         }
+        if (Array.isArray(restoredDraft.selectedColors) && restoredDraft.selectedColors.length > 0) {
+          const matchedIndices = restoredDraft.selectedColors
+            .map((sc) =>
+              product.colors.findIndex(
+                (c) => c.name.toLowerCase() === String(sc.colorName || "").toLowerCase()
+              )
+            )
+            .filter((idx) => idx !== -1);
+          if (matchedIndices.length > 1) {
+            setAddMoreColours(true);
+            setSelectedColorIndices(Array.from(new Set(matchedIndices)));
+          } else if (matchedIndices.length === 1) {
+            setSelectedColorIndices(matchedIndices);
+          }
+        }
 
         if (restoredDraft.printText) setPrintText(restoredDraft.printText);
         if (restoredDraft.logoName || restoredDraft.originalLogoName) {
@@ -380,7 +513,7 @@ export function ProductConfigurator({
             croppedLogoUrl: restoredDraft.croppedLogoUrl || null,
             cropArea: restoredDraft.cropArea || { x: 5, y: 5, width: 90, height: 90 },
             cropDimensions: restoredDraft.cropDimensions || null,
-            autoRemoveBgInCrop: restoredDraft.autoRemoveBg ?? true,
+            autoRemoveBgInCrop: restoredDraft.autoRemoveBg ?? false,
             companyNameInput: restoredDraft.companyName || "",
             additionalTextInput: restoredDraft.customText || "",
             colorName: restoredDraft.colorName || color.name,
@@ -526,7 +659,7 @@ export function ProductConfigurator({
           )
         : [];
 
-      await generateAndDownloadBrandedMockup({
+      const generated = await generateAndDownloadBrandedMockup({
         productName: product.name,
         frontImageUrl: frontSrc,
         backImageUrl: backSrc,
@@ -538,10 +671,29 @@ export function ProductConfigurator({
           allLogoPrintTypes.length > 0 ? `Logo: ${allLogoPrintTypes.join(" & ")}` : undefined,
       });
 
+      if (token) {
+        const activeUuid =
+          savedCustomDesign?.draftUuid || draftUuid || getOrCreateProductDraftUuid(product.slug);
+        await mockupsApi.recordDownload(token, activeUuid, {
+          mockupDataUrl: generated.dataUrl,
+          viewType: "combined",
+          productId: product.id,
+          productSlug: product.slug,
+          productName: product.name,
+          colorName: savedCustomDesign?.colorName || color.name,
+          colorHex: savedCustomDesign?.colorHex || color.hex,
+          frontPreviewUrl: frontSrc,
+          backPreviewUrl: backSrc,
+          leftPreviewUrl: hasLeftCustom ? savedCustomDesign!.leftPreviewUrl : null,
+          rightPreviewUrl: hasRightCustom ? savedCustomDesign!.rightPreviewUrl : null,
+          customizationData: savedCustomDesign || undefined,
+        });
+      }
+
       setDownloadSuccessToast(true);
-      setTimeout(() => setDownloadSuccessToast(false), 3000);
+      setTimeout(() => setDownloadSuccessToast(false), 5000);
     } catch {
-      alert("Could not generate mockup. Please try again.");
+      notify.error("We couldn't generate your mockup right now. Please try again.");
     } finally {
       setIsDownloadingMockup(false);
     }
@@ -593,8 +745,6 @@ export function ProductConfigurator({
   }, []);
   const { addItems } = useCart();
   const { has: hasWishlist, toggle: toggleWishlist } = useWishlist();
-  const router = useRouter();
-  const pathname = usePathname();
   const saved = hasWishlist(product.slug);
 
   const [activeImageIdx, setActiveImageIdx] = useState(0);
@@ -668,48 +818,111 @@ export function ProductConfigurator({
 
   const [sizeError, setSizeError] = useState<string | null>(null);
   const [customizationError, setCustomizationError] = useState<string | null>(null);
+  const [sizePricingRule, setSizePricingRule] = useState<SizePricingRule>(
+    DEFAULT_SIZE_PRICING_RULE
+  );
 
-  // 4-Tier Pricing Structure computed dynamically from single t-shirt selling price (MOQ: 5 pcs)
-  const pricingTiers = useMemo(() => {
-    const base = product.price; // Single t-shirt selling price
-    const p1 = Math.round(base * 0.90); // 5–9 pcs
-    const p2 = Math.round(base * 0.80); // 10–49 pcs
-    const p3 = Math.round(base * 0.70); // 50–99 pcs
-    const p4 = Math.round(base * 0.60); // 100+ pcs
-
-    return [
-      { range: "5–9 pcs", minQty: 5, maxQty: 9, pricePerPc: p1, totalText: `₹${(p1 * 5).toLocaleString("en-IN")}+` },
-      { range: "10–49 pcs", minQty: 10, maxQty: 49, pricePerPc: p2, totalText: `₹${(p2 * 10).toLocaleString("en-IN")}+` },
-      { range: "50–99 pcs", minQty: 50, maxQty: 99, pricePerPc: p3, totalText: `₹${(p3 * 50).toLocaleString("en-IN")}+` },
-      { range: "100+ pcs", minQty: 100, maxQty: null, pricePerPc: p4, totalText: `₹${(p4 * 100).toLocaleString("en-IN")}+` },
-    ];
-  }, [product.price]);
-
-  const activeUnitPrice = useMemo(() => {
-    const qtyCount = totalQty || 5;
-    if (qtyCount >= 100) return pricingTiers[3].pricePerPc;
-    if (qtyCount >= 50) return pricingTiers[2].pricePerPc;
-    if (qtyCount >= 10) return pricingTiers[1].pricePerPc;
-    return pricingTiers[0].pricePerPc;
-  }, [pricingTiers, totalQty]);
-
-  const setSizeQty = (size: string, value: number) => {
-    if (sizeError) setSizeError(null);
-    const sanitized = Math.max(0, Math.min(9999, value));
-    const nextQtyMap = {
-      ...qty,
-      [color.name]: {
-        ...(qty[color.name] ?? {}),
-        [size]: sanitized,
-      },
+  useEffect(() => {
+    let active = true;
+    fetchPublicSizePricingRule().then((rule) => {
+      if (active) setSizePricingRule(rule);
+    });
+    return () => {
+      active = false;
     };
-    setQty(nextQtyMap);
+  }, []);
 
-    let nextTotal = 0;
-    for (const sMap of Object.values(nextQtyMap)) {
-      for (const n of Object.values(sMap)) nextTotal += Number(n) || 0;
+  // 4-Tier Pricing Structure derived dynamically from admin-managed product pricing
+  const pricingTiers = useMemo(
+    () => resolveProductPricingTiers(product),
+    [product]
+  );
+
+  const activeTier = useMemo(() => {
+    if (totalQty >= 5) {
+      return resolveUnitPriceAndTier(product, totalQty);
     }
-    if (!embroideryRule.enabled || nextTotal <= embroideryRule.threshold) {
+    if (selectedTierRange) {
+      const matched = pricingTiers.find((t) => t.range === selectedTierRange);
+      if (matched) return matched;
+    }
+    return pricingTiers[0];
+  }, [pricingTiers, product, selectedTierRange, totalQty]);
+
+  const activeUnitPrice = activeTier.pricePerPc;
+
+  const sizeTotals = useMemo(() => {
+    const totals: Record<string, number> = {};
+    for (const s of productSizes) totals[s] = 0;
+    for (const sMap of Object.values(qty)) {
+      for (const s of productSizes) {
+        totals[s] = (totals[s] ?? 0) + (Number(sMap?.[s]) || 0);
+      }
+    }
+    return totals;
+  }, [productSizes, qty]);
+
+  const extraSizeSummary = useMemo(() => {
+    let extra2xlQty = 0;
+    let extra3xlQty = 0;
+    let extra2xlCharge = 0;
+    let extra3xlCharge = 0;
+    let extraSizeCharge = 0;
+
+    for (const [sizeName, count] of Object.entries(sizeTotals)) {
+      const q = Number(count) || 0;
+      if (q <= 0) continue;
+      const unitExtra = resolveExtraSizeUnitCharge(sizeName, sizePricingRule);
+      if (unitExtra <= 0) continue;
+      const norm = sizeName.trim().toUpperCase();
+      const totalForSize = unitExtra * q;
+      extraSizeCharge += totalForSize;
+      if (norm === "2XL" || norm === "XXL") {
+        extra2xlQty += q;
+        extra2xlCharge += totalForSize;
+      } else if (norm === "3XL") {
+        extra3xlQty += q;
+        extra3xlCharge += totalForSize;
+      }
+    }
+
+    const baseSubtotal = activeUnitPrice * totalQty;
+    const finalOrderAmount = baseSubtotal + extraSizeCharge;
+
+    return {
+      extra2xlQty,
+      extra3xlQty,
+      extra2xlCharge,
+      extra3xlCharge,
+      extraSizeCharge,
+      baseSubtotal,
+      finalOrderAmount,
+    };
+  }, [activeUnitPrice, sizePricingRule, sizeTotals, totalQty]);
+
+  const selectedColorsSummary = useMemo(() => {
+    const indices = addMoreColours ? selectedColorIndices : [colorIdx];
+    return indices.map((idx) => {
+      const c = product.colors[idx] ?? fallbackColor;
+      const qtyBySize = qty[c.name] ?? {};
+      const cTotal = Object.values(qtyBySize).reduce((a, b) => a + (Number(b) || 0), 0);
+      return {
+        colorName: c.name,
+        colorHex: c.hex,
+        qtyBySize,
+        totalQty: cTotal,
+      };
+    });
+  }, [addMoreColours, colorIdx, fallbackColor, product.colors, qty, selectedColorIndices]);
+
+  const syncEmbroideryWithQty = useCallback(
+    (nextQtyMap: Record<string, Record<string, number>>) => {
+      let nextTotal = 0;
+      for (const sMap of Object.values(nextQtyMap)) {
+        for (const n of Object.values(sMap)) nextTotal += Number(n) || 0;
+      }
+      if (embroideryRule.enabled && nextTotal >= embroideryRule.threshold) return;
+
       const hasEmb = (arr?: { type: string; printType?: string }[]) =>
         Boolean(arr?.some((el) => el.type === "logo" && el.printType === "Embroidery"));
       const stripEmb = <T extends { type: string; printType?: string }>(arr?: T[]) =>
@@ -728,7 +941,8 @@ export function ProductConfigurator({
       ) {
         setSavedCustomDesign({
           ...savedCustomDesign,
-          printType: savedCustomDesign.printType === "Embroidery" ? "Printing" : savedCustomDesign.printType,
+          printType:
+            savedCustomDesign.printType === "Embroidery" ? "Printing" : savedCustomDesign.printType,
           frontElements: stripEmb(savedCustomDesign.frontElements) || [],
           backElements: stripEmb(savedCustomDesign.backElements) || [],
           leftElements: stripEmb(savedCustomDesign.leftElements),
@@ -745,14 +959,30 @@ export function ProductConfigurator({
       ) {
         setInProgressDraft({
           ...inProgressDraft,
-          printType: inProgressDraft.printType === "Embroidery" ? "Printing" : inProgressDraft.printType,
+          printType:
+            inProgressDraft.printType === "Embroidery" ? "Printing" : inProgressDraft.printType,
           frontElements: stripEmb(inProgressDraft.frontElements) || [],
           backElements: stripEmb(inProgressDraft.backElements) || [],
           leftElements: stripEmb(inProgressDraft.leftElements),
           rightElements: stripEmb(inProgressDraft.rightElements),
         });
       }
-    }
+    },
+    [embroideryRule.enabled, embroideryRule.threshold, inProgressDraft, savedCustomDesign]
+  );
+
+  const setSizeQty = (size: string, value: number, targetColorName = color.name) => {
+    if (sizeError) setSizeError(null);
+    const sanitized = Math.max(0, Math.min(9999, value));
+    const nextQtyMap = {
+      ...qty,
+      [targetColorName]: {
+        ...(qty[targetColorName] ?? {}),
+        [size]: sanitized,
+      },
+    };
+    setQty(nextQtyMap);
+    syncEmbroideryWithQty(nextQtyMap);
   };
 
   const triggerSwatchPulse = (colorName: string) => {
@@ -766,10 +996,11 @@ export function ProductConfigurator({
     s: string,
     currentValue: number,
     e: React.MouseEvent<HTMLButtonElement>,
+    targetColorName = color.name,
   ) => {
-    setSizeQty(s, currentValue + 1);
+    setSizeQty(s, currentValue + 1, targetColorName);
 
-    const safeColorId = `color-swatch-${color.name.replace(/\s+/g, "-")}`;
+    const safeColorId = `color-swatch-${targetColorName.replace(/\s+/g, "-")}`;
     const targetEl = document.getElementById(safeColorId);
     if (targetEl) {
       const targetRect = targetEl.getBoundingClientRect();
@@ -786,17 +1017,89 @@ export function ProductConfigurator({
       ]);
 
       setTimeout(() => {
-        triggerSwatchPulse(color.name);
+        triggerSwatchPulse(targetColorName);
         setFlyingParticles((prev) => prev.filter((p) => p.id !== particleId));
       }, 500);
     } else {
-      triggerSwatchPulse(color.name);
+      triggerSwatchPulse(targetColorName);
     }
   };
 
   const handleSwatchClick = (idx: number) => {
-    setColorIdx(idx);
-    setActiveImageIdx(0);
+    const clickedColor = product.colors[idx];
+    if (!clickedColor) return;
+
+    if (!addMoreColours) {
+      setColorIdx(idx);
+      setSelectedColorIndices([idx]);
+      setActiveImageIdx(0);
+      // Single-colour mode: keep only one active colour in qty map (carry existing sizes if switching single colour before any multi-select)
+      setQty((prev) => {
+        const existingTarget = prev[clickedColor.name];
+        const prevActive = product.colors[colorIdx]?.name;
+        const carry =
+          existingTarget || (prevActive && prev[prevActive] ? prev[prevActive] : undefined);
+        return carry ? { [clickedColor.name]: carry } : {};
+      });
+      return;
+    }
+
+    // Multi-colour mode
+    const isAlreadySelected = selectedColorIndices.includes(idx);
+    if (isAlreadySelected) {
+      if (selectedColorIndices.length === 1) {
+        // Keep at least one colour selected
+        setColorIdx(idx);
+        setActiveImageIdx(0);
+        return;
+      }
+      const remaining = selectedColorIndices.filter((i) => i !== idx);
+      setSelectedColorIndices(remaining);
+      if (colorIdx === idx) {
+        setColorIdx(remaining[0]);
+        setActiveImageIdx(0);
+      }
+      setQty((prev) => {
+        const next = { ...prev };
+        delete next[clickedColor.name];
+        syncEmbroideryWithQty(next);
+        return next;
+      });
+    } else {
+      setSelectedColorIndices((prev) => [...prev, idx]);
+      setColorIdx(idx);
+      setActiveImageIdx(0);
+    }
+  };
+
+  const handleToggleAddMoreColours = () => {
+    if (!addMoreColours) {
+      setAddMoreColours(true);
+      setSelectedColorIndices((prev) =>
+        prev.includes(colorIdx) ? prev : [colorIdx, ...prev]
+      );
+      setMultiColourNotice("You can now select multiple T-shirt colours.");
+      setTimeout(() => {
+        setMultiColourNotice((curr) =>
+          curr === "You can now select multiple T-shirt colours." ? null : curr
+        );
+      }, 4500);
+    } else {
+      const keepIdx = selectedColorIndices.includes(colorIdx)
+        ? colorIdx
+        : selectedColorIndices[0] ?? 0;
+      const keepColor = product.colors[keepIdx] ?? fallbackColor;
+      setAddMoreColours(false);
+      setColorIdx(keepIdx);
+      setSelectedColorIndices([keepIdx]);
+      setMultiColourNotice(null);
+      setQty((prev) => {
+        const keptSizes = prev[keepColor.name];
+        const next = keptSizes ? { [keepColor.name]: keptSizes } : {};
+        syncEmbroideryWithQty(next);
+        return next;
+      });
+    }
   };
 
   const onLogoChange = (file: File | undefined) => {
@@ -855,6 +1158,7 @@ export function ProductConfigurator({
         colorIdx,
         colorName: savedCustomDesign?.colorName || inProgressDraft?.colorName || color.name,
         colorHex: savedCustomDesign?.colorHex || inProgressDraft?.colorHex || color.hex,
+        selectedColors: selectedColorsSummary,
         selectedSizesQty: overrideQty || qty,
         printText,
         logoName: logoName || savedCustomDesign?.originalLogoName || inProgressDraft?.uploadedLogoName || null,
@@ -898,7 +1202,7 @@ export function ProductConfigurator({
         cropDimensions:
           savedCustomDesign?.cropDimensions || inProgressDraft?.cropDimensions || null,
         autoRemoveBg:
-          savedCustomDesign?.autoRemoveBg ?? inProgressDraft?.autoRemoveBgInCrop ?? true,
+          savedCustomDesign?.autoRemoveBg ?? inProgressDraft?.autoRemoveBgInCrop ?? false,
         companyName:
           savedCustomDesign?.companyName || inProgressDraft?.companyNameInput || "",
         customText:
@@ -934,6 +1238,7 @@ export function ProductConfigurator({
         garmentImageBack: savedCustomDesign?.garmentImageBack || color.backImage || color.image,
         garmentImageLeft: savedCustomDesign?.garmentImageLeft || undefined,
         garmentImageRight: savedCustomDesign?.garmentImageRight || undefined,
+        isCompleted: Boolean(savedCustomDesign?.isCompleted),
         studioStep: inProgressDraft?.studioStep || "studio",
         studioOpen,
         pendingAction,
@@ -953,6 +1258,7 @@ export function ProductConfigurator({
       product.slug,
       qty,
       savedCustomDesign,
+      selectedColorsSummary,
       studioOpen,
       token,
       user?.id,
@@ -971,7 +1277,7 @@ export function ProductConfigurator({
     return () => clearTimeout(timer);
   }, [savedCustomDesign, logoPreview, printText, qty, colorIdx, token, buildDraftPayload]);
 
-  const handleQuickPreset = (count: number) => {
+  const handleQuickPreset = (count: number, targetColorName = color.name) => {
     const currentSizes = productSizes.length > 0 ? productSizes : ["S", "M", "L", "XL", "2XL"];
     const newSizesQty: Record<string, number> = {};
     const base = Math.floor(count / currentSizes.length);
@@ -984,25 +1290,43 @@ export function ProductConfigurator({
       }
       newSizesQty[s] = allocated;
     });
-    setQty((q) => ({
-      ...q,
-      [color.name]: newSizesQty,
-    }));
+    const nextQtyMap = {
+      ...qty,
+      [targetColorName]: newSizesQty,
+    };
+    setQty(nextQtyMap);
+    syncEmbroideryWithQty(nextQtyMap);
   };
 
-  const handleClearColorQty = () => {
-    setQty((q) => {
-      const next = { ...q };
-      delete next[color.name];
-      return next;
-    });
+  const handleClearColorQty = (targetColorName = color.name) => {
+    const next = { ...qty };
+    delete next[targetColorName];
+    setQty(next);
+    syncEmbroideryWithQty(next);
   };
 
   const buildCartLines = useCallback(
     (qtyMap: Record<string, Record<string, number>>, designDraftUuid?: string) => {
       const lines: Parameters<typeof addItems>[0] = [];
+      let combinedMapTotal = 0;
+      const colorMapTotals: Record<string, number> = {};
+      for (const [cn, sizes] of Object.entries(qtyMap)) {
+        let cSum = 0;
+        for (const s of productSizes) {
+          cSum += Number(sizes?.[s]) || 0;
+        }
+        if (cSum > 0) {
+          colorMapTotals[cn] = cSum;
+          combinedMapTotal += cSum;
+        }
+      }
+      const computedTier = resolveUnitPriceAndTier(product, combinedMapTotal || 5);
       const activeDesign = savedCustomDesign
-        ? { ...savedCustomDesign, draftUuid: designDraftUuid || savedCustomDesign.draftUuid }
+        ? {
+            ...savedCustomDesign,
+            draftUuid: designDraftUuid || savedCustomDesign.draftUuid,
+            selectedColors: selectedColorsSummary,
+          }
         : undefined;
 
       for (const [cn, sizes] of Object.entries(qtyMap)) {
@@ -1011,15 +1335,25 @@ export function ProductConfigurator({
         for (const s of productSizes) {
           const n = sizes?.[s] ?? 0;
           if (n > 0) {
+            const extraUnit = resolveExtraSizeUnitCharge(s, sizePricingRule);
+            const extraTotal = extraUnit * n;
             lines.push({
               draftUuid: designDraftUuid || activeDesign?.draftUuid,
               slug: product.slug,
-              name: activeDesign ? `Customized ${product.name}` : product.name,
+              name: product.name,
               image: activeDesign?.frontPreviewUrl || swatch.image,
               colorName: cn,
               colorHex: swatch.hex,
               size: s,
               qty: n,
+              pricingTier: computedTier.range,
+              unitPrice: computedTier.pricePerPc,
+              extraSizeUnitCharge: extraUnit,
+              extraSizeChargeTotal: extraTotal,
+              lineTotal: computedTier.pricePerPc * n + extraTotal,
+              colorTotalQty: colorMapTotals[cn] ?? n,
+              combinedTotalQty: combinedMapTotal || n,
+              selectedColors: selectedColorsSummary,
               frontPreviewUrl: activeDesign?.frontPreviewUrl,
               backPreviewUrl: activeDesign?.backPreviewUrl,
               frontLogoUrl: activeDesign?.frontLogoUrl,
@@ -1031,46 +1365,36 @@ export function ProductConfigurator({
       }
       return lines;
     },
-    [product.colors, product.name, product.slug, productSizes, savedCustomDesign]
+    [product, productSizes, savedCustomDesign, selectedColorsSummary, sizePricingRule]
   );
 
   // branding note (logo filename or print text) goes in as the cart note
   const handleAddToCart = async () => {
-    const isCustomized = Boolean(
-      savedCustomDesign || logoName || (printText && printText.trim().length > 0)
-    );
-    if (!isCustomized) {
-      setCustomizationError(
-        "Please add your custom logo, design in 3D studio, or specify custom text/embroidery notes. TeesZone accepts only customized apparel orders (blank apparel is not available)."
-      );
-      setCustomizerOpen(true);
-      return;
-    }
-
-    if (!user) {
-      setIsRedirectingAuth(true);
-      const saved = await saveCustomizationDraft(
-        buildDraftPayload("GUEST_DRAFT", "add_to_cart"),
-        null
-      );
-      const basePathUrl = pathname || `/products/${product.slug}`;
-      const returnUrl = `${basePathUrl}?draft=${encodeURIComponent(saved.draftUuid)}`;
-      router.push(`/login?next=${encodeURIComponent(returnUrl)}`);
-      return;
-    }
-
     if (totalQty < 5) {
       setSizeError("Minimum order quantity is 5 pcs. Please select at least 5 pcs across sizes.");
       setCustomizerOpen(true);
       return;
     }
 
-    const activeDraft = await saveCustomizationDraft(
-      buildDraftPayload("CART", null),
-      token
+    let resolvedDraftUuid: string | undefined = savedCustomDesign?.draftUuid;
+    const hasCustomization = Boolean(
+      savedCustomDesign || logoName || (printText && printText.trim().length > 0)
     );
-    const lines = buildCartLines(qty, activeDraft.draftUuid);
+    if (hasCustomization && token) {
+      try {
+        const activeDraft = await saveCustomizationDraft(
+          buildDraftPayload("CART", null),
+          token
+        );
+        resolvedDraftUuid = activeDraft.draftUuid;
+      } catch {
+        // Proceed cleanly using client cart state
+      }
+    }
+
+    const lines = buildCartLines(qty, resolvedDraftUuid);
     if (lines.length === 0) {
+      setSizeError("Please enter quantity for at least one size.");
       setCustomizerOpen(true);
       return;
     }
@@ -1078,6 +1402,11 @@ export function ProductConfigurator({
     const tippingSummary = (() => {
       const t = savedCustomDesign?.tipping;
       if (!t) return "";
+      if (t.tippingType && t.tippingType !== "none") {
+        const typeLabel = t.tippingType === "double" ? "Double Tipping" : "Single Tipping";
+        const colorLabel = t.tippingColorName || t.tippingColor || "";
+        return ` | Tipping: ${typeLabel}${colorLabel ? ` (${colorLabel})` : ""}`;
+      }
       const bits: string[] = [];
       if (t.collar?.type !== "none") bits.push(`Collar: ${t.collar.type} (${t.collar.colorHex})`);
       if (t.leftSleeve?.type !== "none") bits.push(`L.Sleeve: ${t.leftSleeve.type} (${t.leftSleeve.colorHex})`);
@@ -1087,13 +1416,15 @@ export function ProductConfigurator({
     const note = savedCustomDesign
       ? `Customized: ${savedCustomDesign.companyName || product.name} | Front: ${savedCustomDesign.frontPositionPreset} | Back: ${savedCustomDesign.backPositionPreset} | Color: ${savedCustomDesign.colorName}${tippingSummary}`
       : logoName
-        ? `Customized — Logo: ${logoName} (will share on WhatsApp)`
+        ? `Customized — Logo: ${logoName}${printText ? ` | Notes: ${printText}` : ""}`
         : printText
-          ? `Customized — Print text: "${printText}"`
-          : "Customized Apparel";
-    addItems(lines, note || undefined);
+          ? `Print notes: "${printText}"`
+          : undefined;
+
+    addItems(lines, note);
     setJustAdded(true);
     setCustomizerOpen(false);
+    router.push("/cart");
   };
 
   const handleBuyNow = async () => {
@@ -1138,6 +1469,11 @@ export function ProductConfigurator({
     const tippingSummary = (() => {
       const t = savedCustomDesign?.tipping;
       if (!t) return "";
+      if (t.tippingType && t.tippingType !== "none") {
+        const typeLabel = t.tippingType === "double" ? "Double Tipping" : "Single Tipping";
+        const colorLabel = t.tippingColorName || t.tippingColor || "";
+        return ` | Tipping: ${typeLabel}${colorLabel ? ` (${colorLabel})` : ""}`;
+      }
       const bits: string[] = [];
       if (t.collar?.type !== "none") bits.push(`Collar: ${t.collar.type} (${t.collar.colorHex})`);
       if (t.leftSleeve?.type !== "none") bits.push(`L.Sleeve: ${t.leftSleeve.type} (${t.leftSleeve.colorHex})`);
@@ -1171,24 +1507,28 @@ export function ProductConfigurator({
   const sizeChartImg = useMemo(() => {
     const url = product.sizeChartImage;
     if (url) {
-      if (url.includes("hoodie-size-chart.webp")) return "/size-charts/hoodie-size-chart.webp";
-      if (url.includes("womens-polo-size-chart.webp")) return "/size-charts/womens-polo-size-chart.webp";
-      if (url.includes("mens-polo-size-chart.webp")) return "/size-charts/mens-polo-size-chart.webp";
+      if (url.includes("hoodie-size-chart.webp")) return assetUrl("/size-charts/hoodie-size-chart.webp");
+      if (url.includes("womens-polo-size-chart.webp")) return assetUrl("/size-charts/womens-polo-size-chart.webp");
+      if (url.includes("mens-polo-size-chart.webp")) return assetUrl("/size-charts/mens-polo-size-chart.webp");
+      if (url.includes("/api/upload/media/")) {
+        const idx = url.indexOf("/api/upload/media/");
+        return assetUrl(url.slice(idx));
+      }
       if (url.includes("teeszone-catalogue-images-2026.s3")) {
         const keyMatch = url.match(/teeszone\/.*$/);
-        if (keyMatch) return `http://localhost:4010/api/upload/media/${keyMatch[0]}`;
+        if (keyMatch) return assetUrl(`/api/upload/media/${keyMatch[0]}`);
       }
-      return url;
+      return assetUrl(url);
     }
     const s = (product.slug || "").toLowerCase();
     const n = (product.name || "").toLowerCase();
     if (s.includes("hoodie") || n.includes("hoodie")) {
-      return "/size-charts/hoodie-size-chart.webp";
+      return assetUrl("/size-charts/hoodie-size-chart.webp");
     }
     if (s.includes("women") || n.includes("women")) {
-      return "/size-charts/womens-polo-size-chart.webp";
+      return assetUrl("/size-charts/womens-polo-size-chart.webp");
     }
-    return "/size-charts/mens-polo-size-chart.webp";
+    return assetUrl("/size-charts/mens-polo-size-chart.webp");
   }, [product.sizeChartImage, product.slug, product.name]);
 
   // Close size chart modal on Escape and lock scroll
@@ -1388,15 +1728,42 @@ export function ProductConfigurator({
 
         {/* Choose Colors */}
         <div id="section-choose-colors" className="mt-5">
-          <p className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-ink">
-            Choose Colors
-            <span className="normal-case font-medium text-body">
-              — {color.name}
-            </span>
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-ink">
+              Choose Colors
+              <span className="normal-case font-medium text-body">
+                — {addMoreColours
+                  ? `${selectedColorIndices.length} selected (${selectedColorsSummary.map((c) => c.colorName).join(", ")})`
+                  : color.name}
+              </span>
+            </p>
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+              <span className="text-xs font-medium text-ink">Add More Colours</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={addMoreColours}
+                aria-label="Add More Colours"
+                onClick={handleToggleAddMoreColours}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  addMoreColours ? "bg-[#80011F]" : "bg-slate-300"
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                    addMoreColours ? "translate-x-4.5" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </label>
+          </div>
+
           <div className="mt-2.5 flex flex-wrap gap-2.5">
             {product.colors.map((c, i) => {
-              const isCurrentlyActive = i === colorIdx;
+              const isSelected = addMoreColours
+                ? selectedColorIndices.includes(i)
+                : i === colorIdx;
+              const isActivePreview = i === colorIdx;
               const isPulsing = pulsingColor === c.name;
               return (
                 <button
@@ -1404,14 +1771,18 @@ export function ProductConfigurator({
                   id={`color-swatch-${c.name.replace(/\s+/g, "-")}`}
                   onClick={() => handleSwatchClick(i)}
                   title={c.name}
-                  aria-label={`Select ${c.name}`}
-                  className={`relative flex h-9 sm:h-10 w-9 sm:w-10 items-center justify-center rounded-full border transition-all duration-300 hover:scale-110 cursor-pointer ${isCurrentlyActive
-                    ? "border-ink ring-2 ring-ink ring-offset-2 shadow-sm"
-                    : "border-ink/20 opacity-80 hover:opacity-100"
-                    } ${isPulsing ? "scale-115 ring-4 ring-accent/50" : ""}`}
+                  aria-label={`${isSelected && addMoreColours ? "Deselect" : "Select"} ${c.name}`}
+                  aria-pressed={isSelected}
+                  className={`relative flex h-9 sm:h-10 w-9 sm:w-10 items-center justify-center rounded-full border transition-all duration-300 hover:scale-110 cursor-pointer ${
+                    isSelected
+                      ? isActivePreview
+                        ? "border-ink ring-2 ring-ink ring-offset-2 shadow-sm"
+                        : "border-[#80011F] ring-2 ring-[#80011F] ring-offset-2 shadow-sm"
+                      : "border-ink/20 opacity-80 hover:opacity-100"
+                  } ${isPulsing ? "scale-115 ring-4 ring-accent/50" : ""}`}
                   style={{ backgroundColor: c.hex }}
                 >
-                  {isCurrentlyActive && (
+                  {isSelected && (
                     <Check
                       size={15}
                       className={`stroke-[2.5] ${LIGHT_HEXES.has(c.hex) ? "text-ink" : "text-white"}`}
@@ -1421,73 +1792,91 @@ export function ProductConfigurator({
               );
             })}
           </div>
+
+          {multiColourNotice && (
+            <div className="mt-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-[#80011F]">
+              {multiColourNotice}
+            </div>
+          )}
         </div>
 
-        {/* Quantity & Tiered Pricing Section (Card layout matching reference specification) */}
+        {/* Quantity & Tiered Pricing Section — Click a tier to allocate colours & sizes inside modal */}
         <div className="mt-5">
           {/* Desktop Layout: 4 Horizontal Cards Side-by-Side */}
           <div className="hidden sm:grid sm:grid-cols-4 sm:gap-2.5 lg:gap-3">
-            {pricingTiers.map((t) => (
-              <div
-                key={t.range}
-                className="group/tier rounded-2xl bg-slate-50/80 p-3.5 lg:p-4 text-center transition-colors duration-200 hover:bg-slate-100/70"
-              >
-                <div className="text-xs lg:text-sm font-bold text-gray-900 tracking-tight">
-                  {t.range}
-                </div>
-                <div className="my-2.5">
-                  <span className="text-2xl lg:text-3xl font-black text-[#80011F] tracking-tight transition-transform duration-200 group-hover/tier:scale-105 inline-block">
-                    ₹{t.pricePerPc}
-                  </span>
-                  <span className="block text-[11px] font-medium text-gray-500">
-                    / piece
-                  </span>
-                </div>
-                <div className="pt-1 text-[11px] lg:text-xs font-medium text-gray-600">
-                  <span className="text-gray-400">Total </span>
-                  <span className="font-semibold text-gray-700">{t.totalText}</span>
-                </div>
-              </div>
-            ))}
+            {pricingTiers.map((t) => {
+              const isTierActive = activeTier.range === t.range && (Boolean(selectedTierRange) || totalQty >= 5);
+              return (
+                <button
+                  key={t.range}
+                  type="button"
+                  onClick={() => openModalForTier(t.range)}
+                  className={`group/tier rounded-2xl p-3.5 lg:p-4 text-center transition-all duration-200 cursor-pointer border ${
+                    isTierActive
+                      ? "border-[#80011F] bg-rose-50/70 ring-1 ring-[#80011F]/30 shadow-xs"
+                      : "border-transparent bg-slate-50/80 hover:bg-slate-100/80 hover:border-line"
+                  }`}
+                >
+                  <div className="text-xs lg:text-sm font-bold text-gray-900 tracking-tight">
+                    {t.range}
+                  </div>
+                  <div className="my-2.5">
+                    <span className="text-2xl lg:text-3xl font-black text-[#80011F] tracking-tight transition-transform duration-200 group-hover/tier:scale-105 inline-block">
+                      ₹{t.pricePerPc}
+                    </span>
+                    <span className="block text-[11px] font-medium text-gray-500">
+                      / piece
+                    </span>
+                  </div>
+                  <div className="pt-1 text-[11px] lg:text-xs font-medium text-gray-600">
+                    <span className="text-gray-400">Total </span>
+                    <span className="font-semibold text-gray-700">{t.totalText}</span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
 
           {/* Mobile Layout: 4 Compact Stacked Vertical Cards */}
           <div className="flex flex-col gap-2 sm:hidden">
-            {pricingTiers.map((t) => (
-              <div
-                key={t.range}
-                className="flex items-center justify-between rounded-xl bg-slate-50/80 px-4 py-3 transition-colors active:bg-slate-100/80"
-              >
-                <div>
-                  <div className="text-xs font-bold text-gray-900">
-                    {t.range}
+            {pricingTiers.map((t) => {
+              const isTierActive = activeTier.range === t.range && (Boolean(selectedTierRange) || totalQty >= 5);
+              return (
+                <button
+                  key={t.range}
+                  type="button"
+                  onClick={() => openModalForTier(t.range)}
+                  className={`flex items-center justify-between rounded-xl px-4 py-3 text-left transition-colors cursor-pointer border ${
+                    isTierActive
+                      ? "border-[#80011F] bg-rose-50/70"
+                      : "border-transparent bg-slate-50/80 active:bg-slate-100/80"
+                  }`}
+                >
+                  <div>
+                    <div className="text-xs font-bold text-gray-900">
+                      {t.range}
+                    </div>
+                    <div className="mt-0.5 flex items-baseline gap-1">
+                      <span className="text-lg font-black text-[#80011F]">
+                        ₹{t.pricePerPc}
+                      </span>
+                      <span className="text-[11px] font-medium text-gray-500">
+                        / piece
+                      </span>
+                    </div>
                   </div>
-                  <div className="mt-0.5 flex items-baseline gap-1">
-                    <span className="text-lg font-black text-[#80011F]">
-                      ₹{t.pricePerPc}
+                  <div className="text-right">
+                    <span className="block text-[10px] font-medium uppercase tracking-wider text-gray-400">
+                      Total
                     </span>
-                    <span className="text-[11px] font-medium text-gray-500">
-                      / piece
+                    <span className="text-xs font-bold text-gray-800">
+                      {t.totalText}
                     </span>
                   </div>
-                </div>
-                <div className="text-right">
-                  <span className="block text-[10px] font-medium uppercase tracking-wider text-gray-400">
-                    Total
-                  </span>
-                  <span className="text-xs font-bold text-gray-800">
-                    {t.totalText}
-                  </span>
-                </div>
-              </div>
-            ))}
+                </button>
+              );
+            })}
           </div>
-        </div>
-
-        {/* Payment Terms Banner (Matches Product Details Design) */}
-        <div className="mt-3.5 rounded-xl border border-emerald-200/80 bg-emerald-50/80 px-4 py-3 text-center text-xs sm:text-sm text-emerald-900">
-          You can pay only <strong className="font-bold text-emerald-950">30%</strong> now, rest{" "}
-          <strong className="font-bold text-emerald-950">70% COD</strong>
         </div>
 
         {restoredBanner && savedCustomDesign && (
@@ -1509,7 +1898,8 @@ export function ProductConfigurator({
 
         {/* ======================================================== */}
         {/* YOUR CUSTOMISED DESIGN CARD — Shown ONLY after clicking Done */}
-        {savedCustomDesign && savedCustomDesign.isCompleted !== false ? (
+        {isSectionVisible("custom:design-your-tshirt", true) &&
+          (savedCustomDesign && savedCustomDesign.isCompleted !== false ? (
           <div className="mt-5 rounded-2xl border-2 border-[#80011F] bg-gradient-to-b from-[#FFFDFE] to-[#FFF8F9] p-4 sm:p-5 shadow-md animate-in fade-in duration-300">
             <div className="flex items-center justify-between border-b border-rose-100 pb-3">
               <div className="flex items-center gap-2">
@@ -1606,15 +1996,34 @@ export function ProductConfigurator({
 
             {/* Customization Details Table */}
             <div className="mt-3.5 rounded-xl bg-white border border-rose-100 p-3 space-y-1.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-gray-500 font-medium">Colour:</span>
-                <span className="flex items-center gap-1.5 font-bold text-gray-900">
-                  <span
-                    className="inline-block h-3 w-3 rounded-full border border-black/10"
-                    style={{ backgroundColor: savedCustomDesign.colorHex }}
-                  />
-                  {savedCustomDesign.colorName}
+              <div className="flex items-start justify-between gap-2">
+                <span className="text-gray-500 font-medium shrink-0">
+                  {addMoreColours && selectedColorsSummary.length > 1 ? "Colours:" : "Colour:"}
                 </span>
+                {addMoreColours && selectedColorsSummary.length > 1 ? (
+                  <div className="flex flex-wrap justify-end gap-1.5">
+                    {selectedColorsSummary.map((sc) => (
+                      <span
+                        key={sc.colorName}
+                        className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-gray-900"
+                      >
+                        <span
+                          className="inline-block h-2.5 w-2.5 rounded-full border border-black/15"
+                          style={{ backgroundColor: sc.colorHex }}
+                        />
+                        {sc.colorName} ({sc.totalQty})
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="flex items-center gap-1.5 font-bold text-gray-900">
+                    <span
+                      className="inline-block h-3 w-3 rounded-full border border-black/10"
+                      style={{ backgroundColor: savedCustomDesign.colorHex }}
+                    />
+                    {savedCustomDesign.colorName}
+                  </span>
+                )}
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-gray-500 font-medium">Print Position:</span>
@@ -1647,6 +2056,31 @@ export function ProductConfigurator({
                   </div>
                 );
               })()}
+              {savedCustomDesign.tipping &&
+                (savedCustomDesign.tipping.tippingType === "single" ||
+                  savedCustomDesign.tipping.tippingType === "double" ||
+                  (savedCustomDesign.tipping.collar?.type &&
+                    savedCustomDesign.tipping.collar.type !== "none")) && (() => {
+                  const t = savedCustomDesign.tipping!;
+                  const tType =
+                    t.tippingType && t.tippingType !== "none"
+                      ? t.tippingType
+                      : t.collar?.type || "single";
+                  const tHex = t.tippingColor || t.collar?.colorHex || "#FFFFFF";
+                  const tName = t.tippingColorName || t.collar?.colorName || tHex;
+                  return (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-gray-500 font-medium">Tipping:</span>
+                      <span className="inline-flex items-center gap-1.5 font-bold text-[#80011F] text-right">
+                        <span
+                          className="inline-block h-3 w-3 rounded-full border border-black/15"
+                          style={{ backgroundColor: tHex }}
+                        />
+                        {tType === "double" ? "Double Tipping" : "Single Tipping"} · {tName}
+                      </span>
+                    </div>
+                  );
+                })()}
               <div className="flex items-center justify-between gap-2">
                 <span className="text-gray-500 font-medium">Total Quantity:</span>
                 <div className="flex items-center gap-2">
@@ -1660,35 +2094,6 @@ export function ProductConfigurator({
                   </button>
                 </div>
               </div>
-              {savedCustomDesign.tipping &&
-                (savedCustomDesign.tipping.collar.type !== "none" ||
-                  savedCustomDesign.tipping.leftSleeve.type !== "none" ||
-                  savedCustomDesign.tipping.rightSleeve.type !== "none") && (
-                  <div className="pt-1 border-t border-rose-100/70 space-y-1">
-                    <span className="text-gray-500 font-medium block">Tipping:</span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {savedCustomDesign.tipping.collar.type !== "none" && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-gray-800">
-                          <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: savedCustomDesign.tipping.collar.colorHex }} />
-                          Collar {savedCustomDesign.tipping.collar.type}
-                        </span>
-                      )}
-                      {savedCustomDesign.tipping.leftSleeve.type !== "none" && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-gray-800">
-                          <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: savedCustomDesign.tipping.leftSleeve.colorHex }} />
-                          {savedCustomDesign.tipping.syncBothSleeves ? "Both Sleeves" : "L Sleeve"} {savedCustomDesign.tipping.leftSleeve.type}
-                        </span>
-                      )}
-                      {!savedCustomDesign.tipping.syncBothSleeves &&
-                        savedCustomDesign.tipping.rightSleeve.type !== "none" && (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-gray-800">
-                            <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: savedCustomDesign.tipping.rightSleeve.colorHex }} />
-                            R Sleeve {savedCustomDesign.tipping.rightSleeve.type}
-                          </span>
-                        )}
-                    </div>
-                  </div>
-                )}
             </div>
 
             {/* Action Buttons: [ Customize Again ] & [ Add to Cart ] & [ Buy Now ] */}
@@ -1724,26 +2129,29 @@ export function ProductConfigurator({
           </div>
         ) : (
           /* Primary CTA Button when not yet customized */
-          <>
-            <button
-              type="button"
-              onClick={handleOpenStudio}
-              className="mt-4 w-full flex items-center justify-center gap-2.5 rounded-2xl bg-[#80011F] hover:bg-[#680119] px-6 py-4 text-base sm:text-lg font-bold text-white shadow-md hover:shadow-xl transition-all cursor-pointer group"
-            >
-              <Sparkles size={20} className="stroke-[2.2] text-rose-200 transition-transform group-hover:rotate-12" />
-              <span>Design Your T-Shirt</span>
-            </button>
+          <button
+            type="button"
+            onClick={handleOpenStudio}
+            className="mt-4 w-full flex items-center justify-center gap-2.5 rounded-2xl bg-[#80011F] hover:bg-[#680119] px-6 py-4 text-base sm:text-lg font-bold text-white shadow-md hover:shadow-xl transition-all cursor-pointer group"
+          >
+            <Sparkles size={20} className="stroke-[2.2] text-rose-200 transition-transform group-hover:rotate-12" />
+            <span>
+              {getSettingConfig<{ buttonText?: string }>("custom:design-your-tshirt")?.buttonText ||
+                "Design Your T-Shirt"}
+            </span>
+          </button>
+        ))}
 
-            {/* Customize Logo & Color Action Secondary Button */}
-            <button
-              type="button"
-              onClick={() => setCustomizerOpen(true)}
-              className="mt-2.5 w-full flex items-center justify-center gap-2 rounded-xl border border-line bg-surface/60 hover:bg-surface px-4 py-2.5 text-xs sm:text-sm font-semibold text-ink transition-all cursor-pointer"
-            >
-              <Pencil size={15} />
-              <span>Add Custom Text / Embroidery Notes</span>
-            </button>
-          </>
+        {isSectionVisible("custom:manual-request", true) && (
+          <ManualCustomizationRequestForm
+            productId={product.id}
+            productSlug={product.slug}
+            productName={product.name}
+            selectedColors={selectedColorsSummary.map((sc) => ({
+              colorName: sc.colorName,
+              colorHex: sc.colorHex,
+            }))}
+          />
         )}
 
         {customizationError && (
@@ -1765,7 +2173,7 @@ export function ProductConfigurator({
           >
             <ShoppingBag size={18} />
             <span>
-              Add {totalQty} pcs to Cart (₹{(activeUnitPrice * totalQty).toLocaleString("en-IN")})
+              Add {totalQty} pcs to Cart (₹{extraSizeSummary.finalOrderAmount.toLocaleString("en-IN")})
             </span>
           </button>
         )}
@@ -1979,36 +2387,43 @@ export function ProductConfigurator({
         onChange={(e) => onLogoChange(e.target.files?.[0])}
       />
 
-      {/* Customize Logo & Color Popup Modal */}
+      {/* Customize Logo, Color & Sizes Modal */}
       {customizerOpen && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Customize Logo & Color"
+          aria-label="Customize Logo, Color & Sizes"
           onClick={() => setCustomizerOpen(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-5 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200"
+          className="fixed inset-0 z-50 flex items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="relative flex flex-col w-full h-full sm:h-auto sm:max-h-[94vh] sm:max-w-4xl md:max-w-5xl sm:rounded-2xl rounded-none bg-white shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200"
+            className="relative flex flex-col w-full h-full sm:h-auto sm:max-h-[94vh] sm:max-w-5xl lg:max-w-6xl sm:rounded-2xl rounded-none bg-white shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200"
           >
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-line px-5 py-4 bg-surface/50">
-              <div className="flex items-center gap-2.5">
-                <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent-soft text-accent">
-                  <Pencil size={18} className="stroke-[2.5]" />
-                </span>
-                <div>
-                  <h3 className="text-base sm:text-lg font-medium text-ink">
+            {/* Modal Header with Back & Close */}
+            <div className="flex items-center justify-between border-b border-line px-4 sm:px-6 py-3.5 bg-surface/50 gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setCustomizerOpen(false)}
+                  className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-ink hover:text-[#80011F] transition-colors cursor-pointer shrink-0"
+                  aria-label="Back to product page"
+                >
+                  <ArrowLeft size={16} />
+                  <span>Back</span>
+                </button>
+                <span className="h-5 w-px bg-line shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm sm:text-base font-medium text-ink truncate">
                     Customize Logo, Color &amp; Sizes
                   </h3>
-                  <p className="text-xs text-body leading-relaxed break-words">{product.name}</p>
+                  <p className="text-[11px] sm:text-xs text-body truncate">{product.name}</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setCustomizerOpen(false)}
-                className="rounded-full p-2 text-body hover:bg-white hover:text-ink transition-colors cursor-pointer"
+                className="rounded-full p-2 text-body hover:bg-white hover:text-ink transition-colors cursor-pointer shrink-0"
                 aria-label="Close modal"
               >
                 <X size={20} />
@@ -2016,54 +2431,123 @@ export function ProductConfigurator({
             </div>
 
             {/* Modal Scrollable Body */}
-            <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-6">
-              {/* Step 1: Color Selection */}
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <span className="text-xs font-bold uppercase tracking-wider text-ink">
-                    1. Select Color
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+              {/* Step 1: Compact Selected Colour Interface + Add More Colours Toggle */}
+              <div className="rounded-xl border border-line bg-surface/35 p-3.5 sm:p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-ink">
+                    1. T-Shirt Colour Selection
                   </span>
-                  <span className="text-xs font-semibold text-accent bg-accent-soft/50 px-2.5 py-0.5 rounded-full">
-                    Active: {color.name}
-                  </span>
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                    <span className="text-xs font-medium text-ink">Add More Colours</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={addMoreColours}
+                      aria-label="Add More Colours inside modal"
+                      onClick={handleToggleAddMoreColours}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                        addMoreColours ? "bg-[#80011F]" : "bg-slate-300"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          addMoreColours ? "translate-x-4.5" : "translate-x-1"
+                        }`}
+                      />
+                    </button>
+                  </label>
                 </div>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  {product.colors.map((c, idx) => {
-                    const isSelected = colorIdx === idx;
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Selected colour chips */}
+                  {(addMoreColours ? selectedColorIndices : [colorIdx]).map((idx) => {
+                    const sc = product.colors[idx];
+                    if (!sc) return null;
+                    const isActiveChip = idx === colorIdx;
                     return (
-                      <button
-                        key={c.name}
-                        type="button"
-                        onClick={() => {
-                          setColorIdx(idx);
-                          setActiveImageIdx(0);
-                        }}
-                        className={`group relative flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition-all cursor-pointer ${isSelected
-                          ? "border-accent bg-accent-soft/30 text-ink ring-2 ring-accent/30 shadow-xs"
-                          : "border-line bg-white text-ink/75 hover:border-ink/40"
-                          }`}
+                      <div
+                        key={sc.name}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                          isActiveChip
+                            ? "border-[#80011F] bg-rose-50/70 text-[#80011F]"
+                            : "border-line bg-white text-ink"
+                        }`}
                       >
-                        <span
-                          className="h-4 w-4 rounded-full border border-black/10 shrink-0"
-                          style={{ backgroundColor: c.hex }}
-                        />
-                        <span>{c.name}</span>
-                        {isSelected && <Check size={14} className="text-accent ml-0.5" />}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setColorIdx(idx);
+                            setActiveImageIdx(0);
+                          }}
+                          className="inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span
+                            className="h-3.5 w-3.5 rounded-full border border-black/15 shrink-0"
+                            style={{ backgroundColor: sc.hex }}
+                          />
+                          <span>{sc.name}</span>
+                        </button>
+                        {addMoreColours && selectedColorIndices.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleSwatchClick(idx)}
+                            aria-label={`Remove ${sc.name}`}
+                            className="ml-0.5 rounded-full p-0.5 text-body hover:text-[#80011F] cursor-pointer"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
                     );
                   })}
+
+                  {/* Compact Colour Dropdown */}
+                  <select
+                    aria-label={addMoreColours ? "Add or select another colour" : "Change T-shirt colour"}
+                    value={addMoreColours ? "" : String(colorIdx)}
+                    onChange={(e) => {
+                      const pickedIdx = Number(e.target.value);
+                      if (Number.isNaN(pickedIdx)) return;
+                      if (addMoreColours) {
+                        if (!selectedColorIndices.includes(pickedIdx)) {
+                          handleSwatchClick(pickedIdx);
+                        } else {
+                          setColorIdx(pickedIdx);
+                        }
+                      } else {
+                        handleSwatchClick(pickedIdx);
+                      }
+                    }}
+                    className="h-8 rounded-lg border border-line bg-white px-2.5 text-xs font-medium text-ink focus:border-[#80011F] focus:outline-hidden cursor-pointer"
+                  >
+                    {addMoreColours && <option value="">+ Add Colour...</option>}
+                    {product.colors.map((c, idx) => (
+                      <option key={c.name} value={String(idx)}>
+                        {c.name}
+                        {addMoreColours && selectedColorIndices.includes(idx) ? " (Selected)" : ""}
+                      </option>
+                    ))}
+                  </select>
                 </div>
+
+                {multiColourNotice && (
+                  <p className="text-[11px] font-medium text-[#80011F]">{multiColourNotice}</p>
+                )}
               </div>
 
-              {/* Step 2: Sizes & Quantities */}
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                  <div>
-                    <span className="text-xs font-bold uppercase tracking-wider text-ink">
+              {/* Step 2: Borderless 2-Column Colour-Wise Sizes (Left) + Overall Order Summary (Right) */}
+              <div className="space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-ink">
                       2. Sizes &amp; Quantities
                     </span>
-                    <span className="ml-2 text-xs font-bold text-accent bg-accent-soft/40 px-2 py-0.5 rounded">
+                    <span className="rounded bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-[#80011F]">
                       MOQ: 5 pcs
+                    </span>
+                    <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-ink">
+                      {activeTier.range} · ₹{activeTier.pricePerPc}/pc
                     </span>
                   </div>
                   {showSizeGuide && (
@@ -2078,142 +2562,313 @@ export function ProductConfigurator({
                   )}
                 </div>
 
-                {/* Quick Presets */}
-                <div className="flex flex-wrap items-center gap-2 mb-3">
-                  <span className="text-[11px] font-semibold text-body">Quick presets:</span>
-                  {[5, 10, 25, 50].map((presetCount) => (
-                    <button
-                      key={presetCount}
-                      type="button"
-                      onClick={() => handleQuickPreset(presetCount)}
-                      className="rounded-lg border border-line bg-surface/70 px-2.5 py-1 text-xs font-bold text-ink hover:border-accent hover:bg-accent-soft/40 hover:text-accent transition-colors cursor-pointer"
-                    >
-                      +{presetCount} pcs
-                    </button>
-                  ))}
-                  {Object.values(qty[color.name] ?? {}).some((v) => v > 0) && (
-                    <button
-                      type="button"
-                      onClick={handleClearColorQty}
-                      className="rounded-lg border border-line bg-white px-2.5 py-1 text-xs font-semibold text-body hover:text-accent hover:bg-red-50 hover:border-red-200 transition-colors cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
+                {selectedTierRange && totalQty >= 5 && selectedTierRange !== activeTier.range && (
+                  <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+                    Combined quantity is <strong>{totalQty} pcs</strong> — pricing automatically updated to{" "}
+                    <strong>{activeTier.range}</strong> (₹{activeTier.pricePerPc}/pc).
+                  </div>
+                )}
 
-                {/* Size Grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  {productSizes.map((s) => {
-                    const currentVal = qty[color.name]?.[s] ?? 0;
-                    const guide = sizeGuideMap[s];
-                    return (
-                      <div
-                        key={s}
-                        className={`flex flex-col justify-between rounded-xl border p-3 transition-colors ${currentVal > 0
-                          ? "border-accent bg-accent-soft/20 shadow-xs"
-                          : "border-line bg-surface/30"
-                          }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-extrabold text-ink">{s}</span>
-                          {guide && (
-                            <span className="text-[10px] font-medium text-body">
-                              Chest {guide}
+                <div className="grid grid-cols-1 xl:grid-cols-[1fr_290px] gap-6 items-start">
+                  {/* Left: Clean Borderless 2-Column Colour Allocation Grid */}
+                  <div
+                    className={
+                      (addMoreColours ? selectedColorIndices : [colorIdx]).length > 1
+                        ? "grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-5"
+                        : "grid grid-cols-1 gap-5"
+                    }
+                  >
+                    {(addMoreColours ? selectedColorIndices : [colorIdx]).map((idx) => {
+                      const sc = product.colors[idx];
+                      if (!sc) return null;
+                      const cQtyMap = qty[sc.name] ?? {};
+                      const cTotal = Object.values(cQtyMap).reduce(
+                        (a, b) => a + (Number(b) || 0),
+                        0
+                      );
+                      const nonZeroSizes = productSizes
+                        .map((sz) => ({ sz, n: Number(cQtyMap[sz]) || 0 }))
+                        .filter((item) => item.n > 0);
+
+                      return (
+                        <div
+                          key={sc.name}
+                          className="pb-4 border-b border-line/60 space-y-2.5 min-w-0"
+                        >
+                          {/* Clean Colour Heading + Inline Presets */}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="h-3.5 w-3.5 rounded-full border border-black/20 shrink-0"
+                                style={{ backgroundColor: sc.hex }}
+                              />
+                              <span className="text-sm font-semibold text-ink truncate">
+                                {sc.name}
+                              </span>
+                              <span className="text-xs font-medium text-[#80011F]">
+                                ({cTotal} pcs)
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1">
+                              {[5, 10, 25, 50].map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => handleQuickPreset(preset, sc.name)}
+                                  className="rounded border border-line/80 bg-surface/60 px-2 py-0.5 text-[11px] font-medium text-ink hover:border-[#80011F] hover:text-[#80011F] cursor-pointer"
+                                >
+                                  +{preset}
+                                </button>
+                              ))}
+                              {cTotal > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleClearColorQty(sc.name)}
+                                  className="rounded px-1.5 py-0.5 text-[11px] text-body hover:text-[#80011F] cursor-pointer"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Single Horizontal Row of Sizes with +₹30 badge on 2XL & 3XL */}
+                          <div className="overflow-x-auto pb-1">
+                            <div className="flex flex-nowrap gap-1.5 min-w-max">
+                              {productSizes.map((s) => {
+                                const currentVal = cQtyMap[s] ?? 0;
+                                const extraUnit = resolveExtraSizeUnitCharge(s, sizePricingRule);
+                                return (
+                                  <div
+                                    key={s}
+                                    className={`w-[66px] shrink-0 rounded-lg border p-1.5 text-center transition-colors ${
+                                      currentVal > 0
+                                        ? "border-[#80011F] bg-rose-50/40"
+                                        : "border-line/80 bg-surface/25"
+                                    }`}
+                                  >
+                                    <div className="text-[11px] font-semibold text-ink leading-tight">
+                                      {s}
+                                      {extraUnit > 0 && (
+                                        <span className="block text-[9px] font-semibold text-[#80011F]">
+                                          +₹{extraUnit}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={9999}
+                                      value={currentVal === 0 ? "" : currentVal}
+                                      placeholder="0"
+                                      aria-label={`${sc.name} ${s} quantity`}
+                                      onChange={(e) => {
+                                        const val = parseInt(e.target.value, 10);
+                                        setSizeQty(
+                                          s,
+                                          Number.isNaN(val) ? 0 : Math.max(0, val),
+                                          sc.name
+                                        );
+                                      }}
+                                      className="mt-1 w-full rounded border border-line bg-white py-1 text-center text-xs font-semibold text-ink focus:border-[#80011F] focus:outline-hidden [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                    />
+                                    <div className="mt-1 flex items-center justify-between gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setSizeQty(s, Math.max(0, currentVal - 1), sc.name)
+                                        }
+                                        disabled={currentVal <= 0}
+                                        className="flex h-5 w-full items-center justify-center rounded border border-line bg-white text-body hover:text-ink disabled:opacity-30 cursor-pointer"
+                                        aria-label={`Decrease ${sc.name} ${s}`}
+                                      >
+                                        <Minus size={11} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => handleIncreaseQty(s, currentVal, e, sc.name)}
+                                        className="flex h-5 w-full items-center justify-center rounded border border-line bg-white text-body hover:text-ink cursor-pointer"
+                                        aria-label={`Increase ${sc.name} ${s}`}
+                                      >
+                                        <Plus size={11} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          {/* Compact inline per-colour size summary */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-body">
+                            <span>
+                              {nonZeroSizes.length > 0
+                                ? nonZeroSizes.map((item) => `${item.sz}: ${item.n}`).join(" · ")
+                                : "No quantities selected"}
                             </span>
-                          )}
+                            <span className="font-semibold text-ink">
+                              Subtotal: {cTotal} pcs
+                            </span>
+                          </div>
                         </div>
-                        <div className="mt-2.5 flex items-center justify-between gap-1.5 bg-white rounded-lg border border-line p-1">
-                          <button
-                            type="button"
-                            onClick={() => setSizeQty(s, currentVal - 1)}
-                            disabled={currentVal <= 0}
-                            className="flex h-7 w-7 items-center justify-center rounded text-body hover:bg-surface hover:text-ink disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer"
-                            aria-label={`Decrease ${s}`}
-                          >
-                            <Minus size={14} />
-                          </button>
-                          <input
-                            type="number"
-                            min="0"
-                            max="9999"
-                            value={currentVal === 0 ? "" : currentVal}
-                            onChange={(e) => {
-                              const val = parseInt(e.target.value, 10);
-                              setSizeQty(s, isNaN(val) ? 0 : val);
-                            }}
-                            placeholder="0"
-                            className="w-12 text-center text-sm font-bold text-ink focus:outline-hidden [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={(e) => handleIncreaseQty(s, currentVal, e)}
-                            className="flex h-7 w-7 items-center justify-center rounded text-body hover:bg-surface hover:text-ink cursor-pointer"
-                            aria-label={`Increase ${s}`}
-                          >
-                            <Plus size={14} />
-                          </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Right Side: Sticky Overall Order Summary (Desktop Right, Mobile Below) */}
+                  <aside className="xl:sticky xl:top-0 rounded-xl bg-surface/65 p-4 text-xs space-y-3 border-l-2 border-[#80011F]/25">
+                    <div className="flex items-center justify-between border-b border-line/70 pb-2">
+                      <span className="font-semibold uppercase tracking-wider text-ink">
+                        Overall Order Summary
+                      </span>
+                      <span className="font-semibold text-[#80011F]">{totalQty} pcs</span>
+                    </div>
+
+                    {/* Selected Colours & Colour-wise quantities */}
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-medium uppercase tracking-wide text-body">
+                        Selected Colours
+                      </p>
+                      {(addMoreColours ? selectedColorIndices : [colorIdx]).map((idx) => {
+                        const sc = product.colors[idx];
+                        if (!sc) return null;
+                        return (
+                          <div key={sc.name} className="flex items-center justify-between">
+                            <span className="flex items-center gap-1.5 text-ink">
+                              <span
+                                className="h-2.5 w-2.5 rounded-full border border-black/20 shrink-0"
+                                style={{ backgroundColor: sc.hex }}
+                              />
+                              <span>{sc.name}</span>
+                            </span>
+                            <strong className="text-ink">{colorTotals[sc.name] ?? 0} pcs</strong>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Size-wise totals */}
+                    {totalQty > 0 && (
+                      <div className="space-y-1.5 pt-2 border-t border-line/70">
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-body">
+                          Size Breakdown
+                        </p>
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                          {productSizes
+                            .filter((s) => (sizeTotals[s] ?? 0) > 0)
+                            .map((s) => (
+                              <span key={s} className="text-body">
+                                {s}: <strong className="text-ink">{sizeTotals[s]}</strong>
+                              </span>
+                            ))}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
+                    )}
 
-                {/* Validation / Status Bar */}
-                <div className="mt-3">
-                  {totalQty < 5 ? (
-                    <div className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
-                      <AlertCircle size={16} className="text-amber-700 shrink-0" />
-                      <span>
-                        Minimum 5 pieces required. Please allocate at least {5 - totalQty} more pc
-                        {5 - totalQty > 1 ? "s" : ""} to add to cart.
-                      </span>
+                    {/* Pricing Tier, Unit Price, Extra Size Charges & Final Total */}
+                    <div className="space-y-1.5 pt-2 border-t border-line/70">
+                      <div className="flex justify-between">
+                        <span className="text-body">Pricing Tier</span>
+                        <strong className="text-ink">{activeTier.range}</strong>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-body">Base Price / Piece</span>
+                        <strong className="text-ink">₹{activeUnitPrice}</strong>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-body">
+                          Base Subtotal ({totalQty} × ₹{activeUnitPrice})
+                        </span>
+                        <strong className="text-ink">
+                          ₹{extraSizeSummary.baseSubtotal.toLocaleString("en-IN")}
+                        </strong>
+                      </div>
+
+                      {extraSizeSummary.extra2xlQty > 0 && (
+                        <div className="flex justify-between text-[#80011F]">
+                          <span>
+                            2XL Extra ({extraSizeSummary.extra2xlQty} × ₹
+                            {sizePricingRule.extraCharge2xl})
+                          </span>
+                          <strong>
+                            +₹{extraSizeSummary.extra2xlCharge.toLocaleString("en-IN")}
+                          </strong>
+                        </div>
+                      )}
+                      {extraSizeSummary.extra3xlQty > 0 && (
+                        <div className="flex justify-between text-[#80011F]">
+                          <span>
+                            3XL Extra ({extraSizeSummary.extra3xlQty} × ₹
+                            {sizePricingRule.extraCharge3xl})
+                          </span>
+                          <strong>
+                            +₹{extraSizeSummary.extra3xlCharge.toLocaleString("en-IN")}
+                          </strong>
+                        </div>
+                      )}
+                      <div className="flex justify-between">
+                        <span className="text-body">Total Extra Size Charges</span>
+                        <strong
+                          className={
+                            extraSizeSummary.extraSizeCharge > 0 ? "text-[#80011F]" : "text-ink"
+                          }
+                        >
+                          ₹{extraSizeSummary.extraSizeCharge.toLocaleString("en-IN")}
+                        </strong>
+                      </div>
+
+                      <div className="flex justify-between items-baseline pt-2 border-t border-line text-sm font-bold text-[#80011F]">
+                        <span>Final Order Amount</span>
+                        <span>₹{extraSizeSummary.finalOrderAmount.toLocaleString("en-IN")}</span>
+                      </div>
                     </div>
-                  ) : (
-                    <div className="flex items-center justify-between rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-900">
-                      <span className="flex items-center gap-1.5">
-                        <CheckCircle2 size={16} className="text-emerald-600" />
-                        <span>{totalQty} pieces allocated across sizes</span>
-                      </span>
-                      <span className="font-bold text-emerald-950">
-                        ₹{activeUnitPrice}/pc tier
-                      </span>
-                    </div>
-                  )}
+
+                    {totalQty < 5 ? (
+                      <div className="flex items-start gap-2 rounded-lg bg-amber-50 px-2.5 py-2 text-[11px] font-medium text-amber-900">
+                        <AlertCircle size={14} className="text-amber-700 shrink-0 mt-0.5" />
+                        <span>
+                          Minimum order quantity is 5 pcs. Add {5 - totalQty} more pc
+                          {5 - totalQty > 1 ? "s" : ""} to add to cart.
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2.5 py-2 text-[11px] font-medium text-emerald-900">
+                        <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                        <span>Ready to add {totalQty} pcs to cart</span>
+                      </div>
+                    )}
+                  </aside>
                 </div>
               </div>
 
-              {/* Step 3: Custom Logo / Artwork (Required - Customized Apparel Only) */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs font-bold uppercase tracking-wider text-ink">
-                    3. Logo / Branding (Required)
+              {/* Step 3: Optional Logo / Branding Attachment */}
+              <div className="rounded-xl border border-line bg-white p-3.5 sm:p-4">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-ink">
+                    3. Logo / Branding Notes (Optional)
                   </span>
-                  <span className="text-[11px] font-semibold text-[#80011F]">* Customization required</span>
+                  <span className="text-[11px] text-body">Attach now or customize in studio</span>
                 </div>
-                <p className="text-xs text-body leading-relaxed mb-3">
-                  TeesZone creates <strong>customized apparel only</strong>. Please upload your logo/artwork or enter custom embroidery notes below to proceed with your order (no blank apparel orders are accepted).
-                </p>
 
                 {logoPreview ? (
-                  <div className="flex items-center gap-3 rounded-xl border border-accent bg-accent-soft/40 p-3.5">
+                  <div className="flex items-center gap-3 rounded-xl border border-accent bg-accent-soft/40 p-3">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={logoPreview}
                       alt="Your logo preview"
-                      className="h-16 w-16 rounded-lg border border-line bg-white object-contain p-1 shrink-0"
+                      className="h-12 w-12 rounded-lg border border-line bg-white object-contain p-1 shrink-0"
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-bold text-ink">{logoName}</p>
-                      <p className="mt-0.5 text-xs text-emerald-700 font-semibold">
-                        Logo attached — Digital mockup will be shared before production
+                      <p className="truncate text-xs font-bold text-ink">{logoName}</p>
+                      <p className="mt-0.5 text-[11px] text-emerald-700 font-medium">
+                        Logo attached
                       </p>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         onClick={() => fileRef.current?.click()}
-                        className="rounded-lg border border-line bg-white px-2.5 py-1.5 text-xs font-bold text-ink hover:bg-surface cursor-pointer"
+                        className="rounded-lg border border-line bg-white px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface cursor-pointer"
                       >
                         Change
                       </button>
@@ -2221,76 +2876,59 @@ export function ProductConfigurator({
                         type="button"
                         onClick={clearLogo}
                         aria-label="Remove logo"
-                        className="rounded-lg p-1.5 text-body hover:bg-white hover:text-accent transition-colors cursor-pointer"
+                        className="rounded-lg p-1.5 text-body hover:bg-white hover:text-accent cursor-pointer"
                       >
-                        <X size={16} />
+                        <X size={15} />
                       </button>
                     </div>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => fileRef.current?.click()}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      onLogoChange(e.dataTransfer.files?.[0]);
-                    }}
-                    className="group flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed border-ink/20 bg-surface/50 px-5 py-6 transition-colors hover:border-accent hover:bg-accent-soft/30 cursor-pointer"
-                  >
-                    <span className="flex h-11 w-11 items-center justify-center rounded-full bg-white text-accent shadow-xs transition-transform group-hover:-translate-y-0.5">
-                      <CloudUpload size={22} />
-                    </span>
-                    <span className="text-sm font-bold text-ink">
-                      Drop logo here or{" "}
-                      <span className="text-accent underline underline-offset-2">browse files</span>
-                    </span>
-                    <span className="text-[11px] text-body">
-                      PNG, JPG, SVG, PDF, AI, EPS — high resolution
-                    </span>
-                  </button>
-                )}
-
-                {/* Print instructions or custom text */}
-                <div className="mt-3">
-                  <label htmlFor="modal-print-text" className="block text-xs font-semibold text-ink mb-1">
-                    Placement / Branding Notes &amp; Custom Text
-                  </label>
-                  <input
-                    id="modal-print-text"
-                    type="text"
-                    value={printText}
-                    onChange={(e) => {
-                      if (customizationError) setCustomizationError(null);
-                      setPrintText(e.target.value);
-                    }}
-                    placeholder="e.g. Left chest embroidery, 3-inch wide, back team name..."
-                    className="w-full rounded-xl border border-line bg-surface/40 px-3.5 py-2.5 text-xs sm:text-sm text-ink placeholder:text-body/60 focus:border-accent focus:bg-white focus:outline-hidden"
-                  />
-                </div>
-
-                {customizationError && (
-                  <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900">
-                    <AlertCircle size={15} className="text-rose-700 shrink-0 mt-0.5" />
-                    <span>{customizationError}</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => fileRef.current?.click()}
+                      className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-ink/25 bg-surface/40 px-4 py-2.5 text-xs font-medium text-ink hover:border-[#80011F] hover:text-[#80011F] transition-colors cursor-pointer"
+                    >
+                      <CloudUpload size={16} />
+                      <span>Upload Logo (PNG, JPG, SVG)</span>
+                    </button>
+                    <input
+                      id="modal-print-text"
+                      type="text"
+                      value={printText}
+                      onChange={(e) => {
+                        if (customizationError) setCustomizationError(null);
+                        setPrintText(e.target.value);
+                      }}
+                      placeholder="Placement / branding notes (optional)..."
+                      className="w-full rounded-xl border border-line bg-surface/40 px-3.5 py-2 text-xs text-ink placeholder:text-body/60 focus:border-[#80011F] focus:bg-white focus:outline-hidden"
+                    />
                   </div>
                 )}
               </div>
             </div>
 
             {/* Modal Sticky Footer */}
-            <div className="border-t border-line bg-surface/50 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="border-t border-line bg-surface/50 px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="flex items-baseline gap-2">
-                  <span className="text-base sm:text-lg font-extrabold text-ink">
-                    ₹{(activeUnitPrice * (totalQty || 5)).toLocaleString("en-IN")}
+                  <span className="text-base sm:text-lg font-bold text-ink">
+                    ₹
+                    {(totalQty > 0
+                      ? extraSizeSummary.finalOrderAmount
+                      : activeUnitPrice * 5
+                    ).toLocaleString("en-IN")}
                   </span>
-                  <span className="text-xs font-semibold text-body">
-                    ({totalQty || 5} pcs @ ₹{activeUnitPrice}/pc)
+                  <span className="text-xs font-medium text-body">
+                    ({totalQty || 5} pcs @ ₹{activeUnitPrice}/pc · {activeTier.range}
+                    {extraSizeSummary.extraSizeCharge > 0
+                      ? ` + ₹${extraSizeSummary.extraSizeCharge.toLocaleString("en-IN")} 2XL/3XL`
+                      : ""}
+                    )
                   </span>
                 </div>
                 <p className="text-[11px] font-medium text-emerald-800">
-                  Pay 30% (₹{Math.round(activeUnitPrice * (totalQty || 5) * 0.3).toLocaleString("en-IN")}) now · 70% COD
+                  100% online payment · Mockup before production
                 </p>
               </div>
 
@@ -2298,15 +2936,16 @@ export function ProductConfigurator({
                 <button
                   type="button"
                   onClick={() => setCustomizerOpen(false)}
-                  className="rounded-xl border border-line bg-white px-4 py-2.5 text-xs sm:text-sm font-bold text-ink hover:bg-surface cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-white px-4 py-2.5 text-xs sm:text-sm font-medium text-ink hover:bg-surface cursor-pointer"
                 >
-                  Cancel
+                  <ArrowLeft size={14} />
+                  <span>Back</span>
                 </button>
                 <button
                   type="button"
                   disabled={totalQty < 5}
                   onClick={handleAddToCart}
-                  className="flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-xs sm:text-sm font-bold text-white shadow-md hover:bg-accent-dark disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
+                  className="flex items-center gap-2 rounded-xl bg-[#80011F] hover:bg-[#680119] px-5 py-2.5 text-xs sm:text-sm font-bold text-white shadow-md disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
                 >
                   <ShoppingBag size={16} />
                   <span>Add to Cart</span>
@@ -2371,6 +3010,8 @@ export function ProductConfigurator({
                 rightElements: inProgressDraft.rightElements || [],
                 tipping: inProgressDraft.tipping || null,
                 tippingGeometry: inProgressDraft.tippingGeometry || null,
+                selectedColors: selectedColorsSummary,
+                initialStep: inProgressDraft.studioStep,
               }
             : null)
         }
@@ -2389,6 +3030,7 @@ export function ProductConfigurator({
               colorIdx,
               colorName: snapshot.colorName,
               colorHex: snapshot.colorHex,
+              selectedColors: selectedColorsSummary,
               selectedSizesQty: qty,
               printText,
               logoName: snapshot.uploadedLogoName || logoName,
@@ -2442,6 +3084,7 @@ export function ProductConfigurator({
           const resultWithUuid: CustomDesignResult = {
             ...result,
             draftUuid: activeUuid,
+            selectedColors: selectedColorsSummary,
           };
 
           setSavedCustomDesign(resultWithUuid);
@@ -2453,12 +3096,19 @@ export function ProductConfigurator({
                 "Custom Logo"
             );
           }
-          // Sync color with customizer
+          // Sync active preview color without wiping out multi-colour selection
           const colorIndex = product.colors.findIndex(
             (c) => c.name === resultWithUuid.colorName
           );
           if (colorIndex !== -1) {
             setColorIdx(colorIndex);
+            setSelectedColorIndices((prev) =>
+              addMoreColours
+                ? prev.includes(colorIndex)
+                  ? prev
+                  : [colorIndex, ...prev]
+                : [colorIndex]
+            );
           }
 
           // Persist to IndexedDB + S3 + MySQL customization_drafts (works for both guest & logged-in users!)
@@ -2473,6 +3123,7 @@ export function ProductConfigurator({
               colorIdx: colorIndex !== -1 ? colorIndex : colorIdx,
               colorName: resultWithUuid.colorName || color.name,
               colorHex: resultWithUuid.colorHex || color.hex,
+              selectedColors: selectedColorsSummary,
               selectedSizesQty: qty,
               printText,
               logoName:
@@ -2633,7 +3284,7 @@ export function ProductConfigurator({
         <div className="fixed bottom-6 right-6 z-50 flex items-center gap-2.5 rounded-2xl bg-[#231F20] text-white px-5 py-3 shadow-2xl border border-white/10 animate-in slide-in-from-bottom-5 duration-200">
           <CheckCircle2 size={18} className="text-emerald-400" />
           <span className="text-xs sm:text-sm font-bold">
-            High-resolution mockup downloaded successfully!
+            Your mockup has been downloaded and saved to My Mockups. You can view it anytime from your account.
           </span>
         </div>
       )}

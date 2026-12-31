@@ -12,6 +12,7 @@ import type {
   Segment,
 } from "@/lib/types";
 import defaultCustomizationColors from "@/data/customizationColors.json";
+import { friendlyErrorMessage } from "@/lib/errors";
 import { assetUrl, basePath } from "@/lib/site";
 
 export const DEFAULT_CUSTOMIZATION_COLORS: CustomizationColorModel[] = defaultCustomizationColors.map((c, i) => ({
@@ -74,10 +75,10 @@ const SERVER_API_URL =
   process.env.API_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4010/api";
 const CLIENT_API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4010/api";
 
-function serverFetchOptions(): RequestInit & { next?: { revalidate: number } } {
+function serverFetchOptions(): RequestInit {
   return {
-    next: { revalidate: 0 },
-    signal: AbortSignal.timeout(3000),
+    cache: "no-store",
+    signal: AbortSignal.timeout(4000),
   };
 }
 
@@ -92,20 +93,31 @@ export interface Navigation {
 }
 
 export async function getNavigation(): Promise<Navigation> {
+  try {
+    const res = await fetch(`${SERVER_API_URL}/navigation`, serverFetchOptions());
+    if (res.ok) {
+      const json = await res.json();
+      const data = json?.data as Navigation | undefined;
+      if (data && Array.isArray(data.segments) && data.segments.length > 0 && Array.isArray(data.collections)) {
+        return data;
+      }
+    }
+  } catch {
+    // Fall back to static navigation when API is unavailable
+  }
+
   const liveCollections = await getCollections();
   const collectionsMap = new Map<string, Collection>();
   for (const c of collections) {
     collectionsMap.set(c.slug, c);
   }
   for (const c of liveCollections) {
-    if (!collectionsMap.has(c.slug)) {
-      collectionsMap.set(c.slug, c);
-    }
+    collectionsMap.set(c.slug, c);
   }
   return { segments, collections: Array.from(collectionsMap.values()) };
 }
 
-function fixImageUrl(url: string | undefined): string {
+export function fixImageUrl(url: string | undefined | null): string {
   if (!url) return "";
   const prefix = basePath ? (basePath.startsWith("/") ? basePath : `/${basePath}`) : "";
   if (url.includes("teeszone-catalogue-images-2026") || url.includes("s3.ap-southeast-2.amazonaws.com")) {
@@ -126,43 +138,44 @@ function fixImageUrl(url: string | undefined): string {
   return url;
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function normalizeColorModel(m: any): ProductColorModel {
+  const frontRaw = m.frontModelUrl || m.modelImageUrl || "";
+  const backRaw = m.backModelUrl || m.modelBackImageUrl || "";
+  const leftRaw = m.leftModelUrl || m.modelLeftImageUrl;
+  const rightRaw = m.rightModelUrl || m.modelRightImageUrl;
+  return {
+    id: m.id,
+    productId: m.productId,
+    productColorId: m.productColorId,
+    colorName: m.colorName,
+    colorHex: m.colorHex,
+    frontModelUrl: fixImageUrl(frontRaw),
+    backModelUrl: fixImageUrl(backRaw),
+    leftModelUrl: leftRaw ? fixImageUrl(leftRaw) : undefined,
+    rightModelUrl: rightRaw ? fixImageUrl(rightRaw) : undefined,
+    s3ObjectKey: m.s3ObjectKey,
+    isActive: m.isActive,
+  };
+}
+
 function fixProduct(p: Product): Product {
-  const rawName = p.name || "";
-  const preserveExactName = Boolean(p.seoTitle) || rawName.startsWith("Men's Polo Half Sleeve T-Shirt");
-  const name =
-    preserveExactName || rawName.startsWith("Customized ") ? rawName : `Customized ${rawName}`;
-
-  let price = p.price;
-  let mrp = p.mrp;
-  let offerPct = p.offerPct;
-
-  if (p.slug === "aerosoft-polo-200") {
-    price = 549;
-    mrp = 1499;
-    offerPct = 63.38;
-  } else if (p.slug === "mens-polo-half-sleeve-240") {
-    price = 925;
-    mrp = 2399;
-    offerPct = 23;
-  } else if (p.slug === "ecoblend-polo-neck-240") {
-    price = 975;
-    mrp = 1199;
-    offerPct = 23;
-  }
-
+  const normalizedModels = Array.isArray(p.colorModels)
+    ? p.colorModels.map(normalizeColorModel)
+    : undefined;
   const colorModels =
     p.slug === "aerosoft-polo-200"
-      ? (p.colorModels && p.colorModels.length > 0 ? p.colorModels : DEFAULT_AEROSOFT_3D_MODELS)
-      : p.colorModels;
+      ? normalizedModels && normalizedModels.length > 0
+        ? normalizedModels
+        : DEFAULT_AEROSOFT_3D_MODELS
+      : normalizedModels;
 
   return {
     ...p,
-    name,
-    price,
-    mrp,
-    offerPct,
+    name: p.name || "",
+    sizeChartImage: p.sizeChartImage ? fixImageUrl(p.sizeChartImage) : p.sizeChartImage ?? null,
     colorModels,
-    colors: p.colors.map((c) => ({
+    colors: (p.colors || []).map((c) => ({
       ...c,
       image: fixImageUrl(c.image),
       backImage: c.backImage ? fixImageUrl(c.backImage) : undefined,
@@ -182,7 +195,7 @@ export async function getProduct3DModels(slug: string): Promise<ProductColorMode
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.data) && json.data.length > 0) {
-        return json.data;
+        return json.data.map(normalizeColorModel);
       }
     }
   } catch {}
@@ -197,7 +210,7 @@ export async function getProducts(): Promise<Product[]> {
     const res = await fetch(`${SERVER_API_URL}/products`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
-      if (Array.isArray(json.data) && json.data.length > 0) {
+      if (Array.isArray(json.data)) {
         return json.data.map(fixProduct);
       }
     }
@@ -212,7 +225,7 @@ export async function getProductsByCollection(slug: string): Promise<Product[]> 
     const res = await fetch(`${SERVER_API_URL}/products?collection=${encodeURIComponent(slug)}`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
-      if (Array.isArray(json.data) && json.data.length > 0) {
+      if (Array.isArray(json.data)) {
         return json.data.map(fixProduct);
       }
     }
@@ -255,9 +268,7 @@ export async function getCollections(): Promise<Collection[]> {
 
 export async function getCollection(slug: string): Promise<Collection | null> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/collections/${encodeURIComponent(slug)}`, {
-      next: { revalidate: 0 },
-    });
+    const res = await fetch(`${SERVER_API_URL}/collections/${encodeURIComponent(slug)}`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
       if (json.data) {
@@ -272,13 +283,11 @@ export async function getCollection(slug: string): Promise<Collection | null> {
 
 export async function getFabrics(): Promise<Fabric[]> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/fabrics`, {
-      next: { revalidate: 0 },
-    });
+    const res = await fetch(`${SERVER_API_URL}/fabrics`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.data) && json.data.length > 0) {
-        return json.data;
+        return json.data.map((f: Fabric) => ({ ...f, image: fixImageUrl(f.image) }));
       }
     }
   } catch {
@@ -289,13 +298,14 @@ export async function getFabrics(): Promise<Fabric[]> {
 
 export async function getReviews(): Promise<Review[]> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/reviews`, {
-      next: { revalidate: 0 },
-    });
+    const res = await fetch(`${SERVER_API_URL}/reviews`, serverFetchOptions());
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.data) && json.data.length > 0) {
-        return json.data;
+        return json.data.map((r: Review) => ({
+          ...r,
+          image: r.image ? fixImageUrl(r.image) : undefined,
+        }));
       }
     }
   } catch {
@@ -342,12 +352,31 @@ export async function postNewsletter(email: string): Promise<void> {
 
 export async function getHomeContent(): Promise<HomeContent | null> {
   try {
-    const res = await fetch(`${SERVER_API_URL}/home-content`, {
-      cache: "no-store",
-    });
+    const res = await fetch(`${SERVER_API_URL}/home-content`, serverFetchOptions());
     if (!res.ok) return null;
     const json = await res.json();
-    return json.data as HomeContent;
+    const hc = json.data as HomeContent | null;
+    if (!hc) return null;
+    return {
+      ...hc,
+      hero: {
+        ...hc.hero,
+        heroImage: hc.hero?.heroImage ? fixImageUrl(hc.hero.heroImage) : "",
+        bgImageDesktop: hc.hero?.bgImageDesktop ? fixImageUrl(hc.hero.bgImageDesktop) : "",
+        bgImageMobile: hc.hero?.bgImageMobile ? fixImageUrl(hc.hero.bgImageMobile) : "",
+      },
+      shopByRange: {
+        ...hc.shopByRange,
+        feature: {
+          ...hc.shopByRange.feature,
+          image: hc.shopByRange?.feature?.image ? fixImageUrl(hc.shopByRange.feature.image) : "",
+        },
+        tiles: (hc.shopByRange?.tiles || []).map((t) => ({
+          ...t,
+          image: t.image ? fixImageUrl(t.image) : "",
+        })),
+      },
+    };
   } catch {
     return null;
   }
@@ -371,6 +400,7 @@ async function request<T>(
 ): Promise<T> {
   const res = await fetch(`${CLIENT_API_URL}${path}`, {
     method: opts.method ?? "GET",
+    cache: "no-store",
     headers: {
       ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
       ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}),
@@ -379,10 +409,22 @@ async function request<T>(
   });
   const json = await res.json().catch(() => null);
   if (!res.ok) {
+    const rawMsg =
+      json?.message ??
+      (res.status >= 500 && path.startsWith("/auth/register")
+        ? "We're temporarily unable to create your account. Please try again shortly."
+        : `Request failed (${res.status})`);
+    const msg = friendlyErrorMessage(
+      rawMsg,
+      path.startsWith("/auth/register") && res.status >= 500
+        ? "We're temporarily unable to create your account. Please try again shortly."
+        : undefined,
+    );
+    const desc = json?.description ? friendlyErrorMessage(json.description) : undefined;
     throw new ApiError(
-      json?.message ?? `Request failed (${res.status})`,
+      msg,
       res.status,
-      json?.description,
+      desc && desc.trim().toLowerCase() !== msg.trim().toLowerCase() ? desc : undefined,
     );
   }
   return json.data as T;
@@ -440,10 +482,105 @@ export async function getCustomization3DModels(): Promise<CustomizationColorMode
   try {
     const data = await request<CustomizationColorModel[]>("/customization/3d-models");
     if (Array.isArray(data) && data.length > 0) {
-      return data;
+      return data.map((m) => ({
+        ...m,
+        modelImageUrl: fixImageUrl(m.modelImageUrl),
+        modelBackImageUrl: m.modelBackImageUrl ? fixImageUrl(m.modelBackImageUrl) : null,
+      }));
     }
   } catch {
     // Fall back to default colors
   }
   return DEFAULT_CUSTOMIZATION_COLORS;
+}
+
+export interface CustomerMockupItem {
+  id: string;
+  draftUuid: string;
+  userId: string | null;
+  productId: string | null;
+  productSlug: string;
+  productName: string;
+  colorName: string;
+  colorHex: string;
+  selectedColors?: Array<{
+    colorName: string;
+    colorHex: string;
+    qtyBySize?: Record<string, number>;
+    totalQty?: number;
+  }> | null;
+  printType?: string;
+  companyName?: string | null;
+  customText?: string | null;
+  frontPositionPreset?: string;
+  backPositionPreset?: string;
+  originalLogoUrl?: string | null;
+  bgRemovedLogoUrl?: string | null;
+  croppedLogoUrl?: string | null;
+  frontPreviewUrl?: string | null;
+  backPreviewUrl?: string | null;
+  leftPreviewUrl?: string | null;
+  rightPreviewUrl?: string | null;
+  generatedMockupUrl?: string | null;
+  frontElements?: unknown[];
+  backElements?: unknown[];
+  leftElements?: unknown[];
+  rightElements?: unknown[];
+  tipping?: unknown;
+  downloadCount: number;
+  lastDownloadedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const mockupsApi = {
+  listMy: async (token: string): Promise<CustomerMockupItem[]> => {
+    const data = await request<{ mockups: CustomerMockupItem[] }>("/mockups/my", { token });
+    return (data?.mockups || []).map((m) => ({
+      ...m,
+      originalLogoUrl: m.originalLogoUrl ? fixImageUrl(m.originalLogoUrl) : null,
+      bgRemovedLogoUrl: m.bgRemovedLogoUrl ? fixImageUrl(m.bgRemovedLogoUrl) : null,
+      croppedLogoUrl: m.croppedLogoUrl ? fixImageUrl(m.croppedLogoUrl) : null,
+      frontPreviewUrl: m.frontPreviewUrl ? fixImageUrl(m.frontPreviewUrl) : null,
+      backPreviewUrl: m.backPreviewUrl ? fixImageUrl(m.backPreviewUrl) : null,
+      leftPreviewUrl: m.leftPreviewUrl ? fixImageUrl(m.leftPreviewUrl) : null,
+      rightPreviewUrl: m.rightPreviewUrl ? fixImageUrl(m.rightPreviewUrl) : null,
+      generatedMockupUrl: m.generatedMockupUrl ? fixImageUrl(m.generatedMockupUrl) : null,
+    }));
+  },
+  recordDownload: (
+    token: string,
+    draftUuid: string,
+    body: {
+      mockupDataUrl?: string;
+      viewType?: string;
+      productId?: string | null;
+      productSlug?: string;
+      productName?: string;
+      colorName?: string;
+      colorHex?: string;
+      frontPreviewUrl?: string | null;
+      backPreviewUrl?: string | null;
+      leftPreviewUrl?: string | null;
+      rightPreviewUrl?: string | null;
+      customizationData?: unknown;
+    }
+  ) =>
+    request<{ mockup: CustomerMockupItem; savedToMyMockups: boolean }>(
+      `/mockups/my/${encodeURIComponent(draftUuid)}/download`,
+      { method: "POST", body, token }
+    ),
+};
+
+export async function getWebsiteSettings() {
+  try {
+    const res = await fetch(`${SERVER_API_URL}/website-settings`, serverFetchOptions());
+    if (res.ok) {
+      const json = await res.json();
+      return json?.data ?? null;
+    }
+  } catch {
+    // fallback gracefully
+  }
+  return null;
 }
